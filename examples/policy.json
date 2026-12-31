@@ -1,0 +1,6 @@
+{
+  "allowTools": ["read_file", "list_dir", "search_*", "write_file", "send_*"],
+  "denyTools": ["exec_*", "delete_*"],
+  "confirmTools": ["write_file", "send_*"],
+  "denyArgPatterns": ["\\.env", "id_rsa", "\\.ssh/", "credentials"]
+}

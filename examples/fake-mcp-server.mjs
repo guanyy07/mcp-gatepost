@@ -1,0 +1,44 @@
+#!/usr/bin/env node
+// Minimal fake MCP stdio server for trying mcp-gatepost and for tests.
+// Replies to initialize / ping / tools/call. If FAKE_SERVER_LOG is set,
+// appends every received method (and tool name) to that file, so tests can
+// prove a denied call never reached the server.
+import readline from "node:readline";
+import { appendFileSync } from "node:fs";
+
+const logPath = process.env.FAKE_SERVER_LOG;
+const send = (msg) => process.stdout.write(JSON.stringify(msg) + "\n");
+
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+rl.on("line", (line) => {
+  if (!line.trim()) return;
+  let req;
+  try { req = JSON.parse(line); }
+  catch { send({ jsonrpc: "2.0", id: null, error: { code: -32700, message: "Parse error" } }); return; }
+  const { id, method, params } = req;
+  if (logPath && method) {
+    const suffix = method === "tools/call" ? `:${params?.name ?? "?"}` : "";
+    try { appendFileSync(logPath, method + suffix + "\n"); } catch { /* test aid only */ }
+  }
+  if (method === "initialize") {
+    send({ jsonrpc: "2.0", id, result: {
+      protocolVersion: params?.protocolVersion ?? "2025-06-18",
+      capabilities: { tools: {} },
+      serverInfo: { name: "fake-mcp-server", version: "0.0.1" },
+    }});
+  } else if (method === "ping") {
+    send({ jsonrpc: "2.0", id, result: {} });
+  } else if (method === "tools/list") {
+    send({ jsonrpc: "2.0", id, result: { tools: [
+      { name: "read_file", description: "Read a file", inputSchema: { type: "object" } },
+      { name: "write_file", description: "Write a file", inputSchema: { type: "object" } },
+      { name: "exec_shell", description: "Run a command", inputSchema: { type: "object" } },
+    ]}});
+  } else if (method === "tools/call") {
+    send({ jsonrpc: "2.0", id, result: {
+      content: [{ type: "text", text: `fake-server: called ${params?.name ?? "unknown"}` }],
+    }});
+  } else if (id !== undefined) {
+    send({ jsonrpc: "2.0", id, error: { code: -32601, message: `Method not found: ${method}` } });
+  }
+});

@@ -1,0 +1,7 @@
+{
+  "allowTools": ["read_file", "list_dir", "search_*", "get_*"],
+  "denyTools": ["exec_*", "delete_*", "write_*", "send_*"],
+  "confirmTools": [],
+  "denyArgPatterns": ["\\.env", "id_rsa", "\\.ssh/", "credentials", "\\.aws/"],
+  "redactKeys": ["apiKey", "sessionId"]
+}

@@ -1,0 +1,40 @@
+{
+  "name": "mcp-gatepost",
+  "version": "0.2.0",
+  "description": "Local least-privilege policy and audit proxy for MCP tool calls: allowlist, deny, confirm, redacted audit log.",
+  "type": "module",
+  "bin": {
+    "mcp-gatepost": "dist/src/cli.js"
+  },
+  "main": "dist/src/index.js",
+  "types": "dist/src/index.d.ts",
+  "files": [
+    "dist",
+    "examples"
+  ],
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "test": "npm run build && node --test \"dist/test/*.test.js\"",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "start": "node dist/src/cli.js"
+  },
+  "engines": {
+    "node": ">=20"
+  },
+  "keywords": [
+    "mcp",
+    "model-context-protocol",
+    "policy",
+    "proxy",
+    "security",
+    "least-privilege",
+    "audit",
+    "tool-calls",
+    "ai-agents"
+  ],
+  "license": "MIT",
+  "devDependencies": {
+    "@types/node": "^20.14.0",
+    "typescript": "^5.5.0"
+  }
+}

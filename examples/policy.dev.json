@@ -1,0 +1,7 @@
+{
+  "allowTools": ["read_file", "list_dir", "search_*", "write_file", "edit_*", "run_tests", "git_status", "git_diff"],
+  "denyTools": ["exec_*", "delete_*", "deploy_*", "git_push"],
+  "confirmTools": ["write_file", "edit_*", "run_tests"],
+  "denyArgPatterns": ["\\.env", "id_rsa", "\\.ssh/", "credentials", "rm\\s+-rf", "--force"],
+  "redactKeys": ["apiKey", "sessionId"]
+}
