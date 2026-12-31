@@ -16,6 +16,8 @@ test("cli --help and --version", () => {
   assert.equal(help.status, 0);
   assert.match(help.stdout, /mcp-gatepost proxy/);
   assert.match(run(["--version"]).stdout, /^\d+\.\d+\.\d+/);
+  const pkg = JSON.parse(readFileSync(join(ROOT, "package.json"), "utf8"));
+  assert.equal(run(["--version"]).stdout.trim(), pkg.version, "CLI version matches package.json");
   assert.equal(run(["nonsense"]).status, 2);
 });
 

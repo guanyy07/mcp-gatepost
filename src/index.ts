@@ -7,9 +7,11 @@ export interface Policy {
   denyTools?: string[];
   /** Require human confirmation before running. Supports a single trailing * glob. */
   confirmTools?: string[];
-  /** Extra argument keys (case-insensitive substring) redacted in verdicts/audit. */
+  /** Extra argument keys (case-insensitive substring) redacted in verdicts/audit,
+   *  on top of built-in sensitive key names and secret-shaped values. */
   redactKeys?: string[];
-  /** Deny calls whose string arguments match these regex sources (case-insensitive). */
+  /** Deny calls whose string arguments (keys and values, recursively)
+   *  match these regex sources (case-insensitive). */
   denyArgPatterns?: string[];
 }
 export interface ToolCall { tool: string; args?: Record<string, unknown>; }
@@ -71,33 +73,100 @@ export function validatePolicy(input: unknown): Policy {
   return obj as Policy;
 }
 
-const DEFAULT_REDACT = ["key", "token", "secret", "password", "authorization", "cookie"];
-
 function matches(pattern: string, tool: string): boolean {
   return pattern.endsWith("*") ? tool.startsWith(pattern.slice(0, -1)) : pattern === tool;
 }
 const anyMatch = (patterns: string[] | undefined, tool: string): boolean =>
   (patterns ?? []).some((p) => matches(p, tool));
 
+/**
+ * Built-in sensitive key names, matched per word token (camelCase and
+ * non-alphanumeric boundaries) so `apiKey`, `auth_token` and `password`
+ * redact, but `monkey`, `keyboard` and `max_tokens` do not.
+ * User-supplied `redactKeys` keep the simpler substring semantics.
+ */
+const SENSITIVE_TOKENS = new Set([
+  "key", "apikey", "token", "secret", "password", "passwd", "pwd",
+  "authorization", "auth", "cookie", "credential", "credentials", "private",
+]);
+function isSensitiveKey(key: string, extraKeys: string[]): boolean {
+  const tokens = key
+    .replace(/([a-z0-9])([A-Z])/g, "$1 $2")
+    .replace(/([A-Z]+)([A-Z][a-z])/g, "$1 $2")
+    .toLowerCase().split(/[^a-z0-9]+/).filter(Boolean);
+  if (tokens.some((t) => SENSITIVE_TOKENS.has(t))) return true;
+  const lower = key.toLowerCase();
+  return extraKeys.some((k) => lower.includes(k.toLowerCase()));
+}
+
+/** Well-known secret shapes redacted wherever they appear in a string value. */
+const SECRET_VALUE_PATTERNS: Array<[RegExp, string]> = [
+  [/-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z ]*PRIVATE KEY-----|$)/g, "[REDACTED:private-key]"],
+  [/\bBearer\s+[A-Za-z0-9._~+/=-]{8,}/gi, "Bearer [REDACTED]"],
+  [/\bsk-[A-Za-z0-9_-]{16,}/g, "[REDACTED:api-key]"],
+  [/\bgh[pousr]_[A-Za-z0-9]{20,}/g, "[REDACTED:github-token]"],
+  [/\bgithub_pat_[A-Za-z0-9_]{20,}/g, "[REDACTED:github-token]"],
+  [/\bAKIA[0-9A-Z]{16}\b/g, "[REDACTED:aws-key]"],
+  [/\bxox[baprs]-[A-Za-z0-9-]{10,}/g, "[REDACTED:slack-token]"],
+  [/\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{5,}/g, "[REDACTED:jwt]"],
+  [/([?&](?:access_token|api_key|apikey|token|secret|password)=)[^&\s"']+/gi, "$1[REDACTED]"],
+];
+export function redactStringValue(s: string): string {
+  let out = s;
+  for (const [re, replacement] of SECRET_VALUE_PATTERNS) out = out.replace(re, replacement);
+  return out;
+}
+
+const MAX_REDACT_DEPTH = 32;
+const MAX_REDACT_STRING = 4096;
+
 export function redactArgs(args: Record<string, unknown> = {}, extraKeys: string[] = []): Record<string, unknown> {
-  const keys = [...DEFAULT_REDACT, ...extraKeys].map((k) => k.toLowerCase());
-  const walk = (v: unknown): unknown => {
-    if (Array.isArray(v)) return v.map(walk);
+  const walk = (v: unknown, depth: number): unknown => {
+    if (typeof v === "string") {
+      const redacted = redactStringValue(v);
+      return redacted.length > MAX_REDACT_STRING
+        ? `${redacted.slice(0, MAX_REDACT_STRING)}…[truncated ${redacted.length - MAX_REDACT_STRING} chars]`
+        : redacted;
+    }
+    if (depth > MAX_REDACT_DEPTH) return "[TRUNCATED:too-deep]";
+    if (Array.isArray(v)) return v.map((x) => walk(x, depth + 1));
     if (v && typeof v === "object") {
       return Object.fromEntries(Object.entries(v as Record<string, unknown>).map(([k, val]) =>
-        [k, keys.some((rk) => k.toLowerCase().includes(rk)) ? "[REDACTED]" : walk(val)]));
+        [k, isSensitiveKey(k, extraKeys) ? "[REDACTED]" : walk(val, depth + 1)]));
     }
     return v;
   };
-  return walk(args) as Record<string, unknown>;
+  return walk(args, 0) as Record<string, unknown>;
 }
 
-function stringValues(v: unknown, out: string[] = [], depth = 0): string[] {
-  if (depth > 32 || out.length > 10_000) return out; // bound work on hostile args
-  if (typeof v === "string") out.push(v);
-  else if (Array.isArray(v)) v.forEach((x) => stringValues(x, out, depth + 1));
-  else if (v && typeof v === "object") Object.values(v).forEach((x) => stringValues(x, out, depth + 1));
-  return out;
+interface ScanResult { strings: string[]; truncated: boolean; }
+
+/**
+ * Collect every string in args — keys as well as values, since a payload
+ * can hide in `{"../.env": true}`. Work is bounded, but hitting the bound
+ * is reported so the caller can fail closed instead of silently scanning
+ * only a prefix (padding evasion).
+ */
+function scanStrings(v: unknown, out: string[] = [], depth = 0): ScanResult {
+  if (depth > 32 || out.length > 10_000) return { strings: out, truncated: true };
+  if (typeof v === "string") { out.push(v); return { strings: out, truncated: false }; }
+  let truncated = false;
+  if (Array.isArray(v)) {
+    for (const x of v) truncated = scanStrings(x, out, depth + 1).truncated || truncated;
+  } else if (v && typeof v === "object") {
+    for (const [k, val] of Object.entries(v)) {
+      out.push(k);
+      truncated = scanStrings(val, out, depth + 1).truncated || truncated;
+    }
+  }
+  return { strings: out, truncated };
+}
+
+const regexCache = new Map<string, RegExp>();
+function compilePattern(src: string): RegExp {
+  let re = regexCache.get(src);
+  if (!re) { re = new RegExp(src, "i"); regexCache.set(src, re); }
+  return re;
 }
 
 /**
@@ -118,12 +187,18 @@ export function evaluateCall(policy: Policy, call: ToolCall): Verdict {
     reasons.push(`tool "${call.tool}" is not on the allowlist (least privilege)`);
     return { decision: "deny", reasons, redactedArgs };
   }
-  for (const src of policy.denyArgPatterns ?? []) {
-    const re = new RegExp(src, "i");
-    // Never echo the matched argument: it may itself be the secret.
-    if (stringValues(call.args ?? {}).some((s) => re.test(s))) {
-      reasons.push(`argument matches denied pattern /${src}/i`);
+  if ((policy.denyArgPatterns ?? []).length > 0) {
+    const scan = scanStrings(call.args ?? {});
+    if (scan.truncated) {
+      reasons.push("arguments too large/deep to scan completely (fail closed)");
       return { decision: "deny", reasons, redactedArgs };
+    }
+    for (const src of policy.denyArgPatterns ?? []) {
+      // Never echo the matched argument: it may itself be the secret.
+      if (scan.strings.some((s) => compilePattern(src).test(s))) {
+        reasons.push(`argument matches denied pattern /${src}/i`);
+        return { decision: "deny", reasons, redactedArgs };
+      }
     }
   }
   if (anyMatch(policy.confirmTools, call.tool)) {
@@ -139,7 +214,9 @@ export interface AuditEntry {
   args: Record<string, unknown>;
   /** True when the proxy forwarded the call anyway (dry-run); decision is what *would* happen. */
   dryRun?: boolean;
-  /** e.g. "confirm-allowed" when --confirm-mode allow overrode a confirm verdict. */
+  /** How a confirm verdict was resolved: "confirm-allowed" (flag),
+   *  "confirm-approved" / "confirm-rejected" / "confirm-timeout" /
+   *  "confirm-unavailable" (interactive prompt). */
   override?: string;
 }
 
@@ -153,9 +230,24 @@ export function auditLog(
   return entry;
 }
 
+/**
+ * Starter policy. Tool names differ per server — the read/list/search/get
+ * prefixes cover the common read-only tools of the reference filesystem
+ * server (read_text_file, list_directory, search_files, get_file_info),
+ * the GitHub server (get_file_contents, search_code) and similar.
+ * Check your server's tools/list and tighten; see examples/ for
+ * per-server profiles. Patterns spare the harmless lookalikes
+ * (.env.example, id_rsa.pub, credentials-guide.md) and cover Windows
+ * backslash paths (.ssh\config), not just POSIX ones.
+ */
 export const EXAMPLE_POLICY: Policy = {
-  allowTools: ["read_file", "list_dir", "search_*", "write_file", "send_*"],
+  allowTools: ["read_*", "list_*", "search_*", "get_*", "directory_tree", "write_file", "edit_file", "send_*"],
   denyTools: ["exec_*", "delete_*"],
-  confirmTools: ["write_file", "send_*"],
-  denyArgPatterns: ["\\.env", "id_rsa", "\\.ssh/", "credentials"],
+  confirmTools: ["write_file", "edit_file", "send_*"],
+  denyArgPatterns: [
+    "\\.env(?!\\.example\\b)",
+    "id_(rsa|ed25519|ecdsa)(?!\\.pub\\b)",
+    "\\.ssh[/\\\\]",
+    "(^|[/\\\\._-])credentials($|[./\\\\])",
+  ],
 };

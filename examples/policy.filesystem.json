@@ -1,0 +1,6 @@
+{
+  "allowTools": ["read_*", "list_*", "search_files", "directory_tree", "get_file_info", "write_file", "append_file", "edit_file", "create_directory", "move_file", "copy_file"],
+  "denyTools": ["delete_*"],
+  "confirmTools": ["write_file", "append_file", "edit_file", "create_directory", "move_file", "copy_file"],
+  "denyArgPatterns": ["\\.env(?!\\.example\\b)", "id_(rsa|ed25519|ecdsa)(?!\\.pub\\b)", "\\.ssh[/\\\\]", "\\.aws[/\\\\]", "(^|[/\\\\._-])credentials($|[./\\\\])"]
+}

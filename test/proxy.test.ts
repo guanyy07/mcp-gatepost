@@ -105,7 +105,7 @@ test("proxy confirm defaults to refusal with explanation; --confirm-mode allow f
   h.send(call(1, "write_file", { path: "x.md" }));
   const refused = await h.next();
   assert.equal(refused.error.code, -32002);
-  assert.match(refused.error.message, /no TTY/);
+  assert.match(refused.error.message, /--confirm-mode prompt/);
   await h.close();
   assert.ok(!existsSync(h.serverLog) || !readFileSync(h.serverLog, "utf8").includes("write_file"));
 
@@ -160,4 +160,36 @@ test("proxy fails closed on unparseable input and bad server command", async () 
     { stdio: ["pipe", "pipe", "pipe"] });
   const code = await new Promise<number>((res) => proc.on("exit", (c) => res(c ?? -1)));
   assert.equal(code, 127);
+});
+
+test("proxy --confirm-mode prompt without a terminal fails closed", async () => {
+  // stdin/stdout are pipes; if this environment has a controlling
+  // terminal the prompt simply times out (1s) — either way it denies.
+  const h = startProxy(POLICY, ["--confirm-mode", "prompt", "--confirm-timeout", "1"]);
+  h.send(call(1, "write_file", { path: "x.md" }));
+  const refused = await h.next();
+  assert.equal(refused.error.code, -32002);
+  assert.match(refused.error.message, /not approved \((timeout|unavailable)\)/);
+  await h.close();
+  assert.ok(!existsSync(h.serverLog) || !readFileSync(h.serverLog, "utf8").includes("write_file"));
+  const audit = JSON.parse(readFileSync(h.audit, "utf8").trim());
+  assert.match(audit.override, /^confirm-(timeout|unavailable)$/);
+});
+
+test("proxy rejects non-object arguments and duplicate-key tricks", async () => {
+  const h = startProxy(POLICY);
+  h.send({ jsonrpc: "2.0", id: 1, method: "tools/call",
+    params: { name: "read_file", arguments: "config/.env" } });
+  const bad = await h.next();
+  assert.equal(bad.error.code, -32602);
+  // Duplicate "method" keys: JSON.parse keeps the last ("ping"), so the
+  // proxy forwards the canonical re-serialization — a first-key-wins
+  // server can no longer see a tools/call the proxy never gated.
+  h.proc.stdin!.write('{"jsonrpc":"2.0","id":2,"method":"tools/call","method":"ping","params":{}}\n');
+  const pong = await h.next();
+  assert.equal(pong.id, 2);
+  assert.deepEqual(pong.result, {});
+  await h.close();
+  const seen = existsSync(h.serverLog) ? readFileSync(h.serverLog, "utf8") : "";
+  assert.ok(!seen.includes("tools/call"), "no ungated tools/call reached the server");
 });

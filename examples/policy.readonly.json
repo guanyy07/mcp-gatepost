@@ -1,7 +1,7 @@
 {
-  "allowTools": ["read_file", "list_dir", "search_*", "get_*"],
+  "allowTools": ["read_*", "list_*", "search_*", "get_*", "directory_tree"],
   "denyTools": ["exec_*", "delete_*", "write_*", "send_*"],
   "confirmTools": [],
-  "denyArgPatterns": ["\\.env", "id_rsa", "\\.ssh/", "credentials", "\\.aws/"],
+  "denyArgPatterns": ["\\.env(?!\\.example\\b)", "id_(rsa|ed25519|ecdsa)(?!\\.pub\\b)", "\\.ssh[/\\\\]", "\\.aws[/\\\\]", "(^|[/\\\\._-])credentials($|[./\\\\])"],
   "redactKeys": ["apiKey", "sessionId"]
 }

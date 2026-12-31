@@ -1,7 +1,10 @@
 import { spawn, type ChildProcess } from "node:child_process";
 import { appendFileSync } from "node:fs";
 import type { Readable, Writable } from "node:stream";
-import { auditLog, evaluateCall, type Policy } from "./index.js";
+import { auditLog, evaluateCall, type Policy, type ToolCall, type Verdict } from "./index.js";
+import { createTtyConfirmer, type Confirmer } from "./confirm.js";
+
+export type ConfirmMode = "deny" | "allow" | "prompt";
 
 export interface ProxyOptions {
   policy: Policy;
@@ -9,9 +12,18 @@ export interface ProxyOptions {
   args?: string[];
   /** Forward everything; audit what would have been denied/confirmed. */
   dryRun?: boolean;
-  /** "deny" (default): confirm verdicts become JSON-RPC errors — a stdio
-   *  proxy has no TTY to ask a human. "allow": forward them, tagged in audit. */
-  confirmMode?: "deny" | "allow";
+  /**
+   * What to do with confirm verdicts:
+   * - "deny" (default): refuse with a JSON-RPC error.
+   * - "prompt": ask a human on the controlling terminal (/dev/tty);
+   *   timeout / no TTY / any non-"y" answer denies (fail closed).
+   * - "allow": forward them, tagged in the audit log.
+   */
+  confirmMode?: ConfirmMode;
+  /** Prompt timeout in ms (default 30_000). Only used in prompt mode. */
+  confirmTimeoutMs?: number;
+  /** Injectable confirmer (tests, custom UIs). Implies prompt mode. */
+  confirmer?: Confirmer;
   auditPath?: string;
   input?: Readable;
   output?: Writable;
@@ -31,18 +43,29 @@ interface JsonRpcMessage {
 }
 const hasId = (m: JsonRpcMessage): boolean =>
   Object.prototype.hasOwnProperty.call(m, "id") && m.id !== undefined;
+const isPlainObject = (v: unknown): v is Record<string, unknown> =>
+  !!v && typeof v === "object" && !Array.isArray(v);
 
 /**
  * Run a stdio MCP proxy: client <-> gatepost <-> server command.
  * Only client->server `tools/call` requests are gated; everything else
  * (initialize, tools/list, ping, notifications, server responses) is
- * forwarded byte-for-byte. Resolves with the exit code to use.
+ * forwarded. Messages are re-serialized canonically rather than forwarded
+ * byte-for-byte, so duplicate JSON keys cannot make the proxy and the
+ * server disagree about what a message says (parser-differential attack).
+ * Resolves with the exit code to use.
  */
 export function runProxy(opts: ProxyOptions): Promise<number> {
   const input = opts.input ?? process.stdin;
   const output = opts.output ?? process.stdout;
   const log = opts.log ?? ((m: string) => process.stderr.write(`mcp-gatepost: ${m}\n`));
-  const confirmMode = opts.confirmMode ?? "deny";
+  const confirmMode: ConfirmMode = opts.confirmer ? "prompt" : (opts.confirmMode ?? "deny");
+  const confirmTimeoutMs = opts.confirmTimeoutMs ?? 30_000;
+  if (!Number.isFinite(confirmTimeoutMs) || confirmTimeoutMs <= 0 || confirmTimeoutMs > 600_000) {
+    log(`invalid confirm timeout ${confirmTimeoutMs}ms (must be 1..600000)`);
+    return Promise.resolve(2);
+  }
+  const confirmer = opts.confirmer ?? createTtyConfirmer({ timeoutMs: confirmTimeoutMs, log });
 
   if (opts.dryRun) log("WARNING: --dry-run is on; policy is NOT enforced, would-deny calls are only logged");
   if (confirmMode === "allow") log("WARNING: --confirm-mode allow; confirmTools will run without human confirmation");
@@ -66,7 +89,9 @@ export function runProxy(opts: ProxyOptions): Promise<number> {
     }
 
     let settled = false;
-    const finish = (code: number) => { if (!settled) { settled = true; resolve(code); } };
+    const finish = (code: number) => {
+      if (!settled) { settled = true; confirmer.close?.(); resolve(code); }
+    };
 
     child.on("error", (e) => {
       log(`failed to start server command "${opts.command}": ${e.message}`);
@@ -88,54 +113,102 @@ export function runProxy(opts: ProxyOptions): Promise<number> {
     });
 
     const sendToClient = (msg: unknown) => output.write(JSON.stringify(msg) + "\n");
-    const forward = (raw: string) => { child.stdin!.write(raw + "\n"); };
+    const forward = (msg: JsonRpcMessage) => { child.stdin!.write(JSON.stringify(msg) + "\n"); };
+    const rpcError = (msg: JsonRpcMessage, code: number, message: string, data?: unknown) => {
+      if (hasId(msg)) sendToClient({ jsonrpc: "2.0", id: msg.id, error: { code, message, ...(data ? { data } : {}) } });
+    };
 
-    const handleMessage = (msg: JsonRpcMessage, raw: string): void => {
-      if (msg.method !== "tools/call") { forward(raw); return; }
+    /** Returns false when auditing is configured but the write failed. */
+    const audit = (call: ToolCall, verdict: Verdict, override?: string): boolean => {
+      if (!opts.auditPath) return true;
+      try {
+        auditLog(opts.auditPath, call, verdict,
+          { ...(opts.dryRun ? { dryRun: true } : {}), ...(override ? { override } : {}) });
+        return true;
+      } catch (e) {
+        log(`cannot write audit log "${opts.auditPath}": ${(e as Error).message}`);
+        return false;
+      }
+    };
+
+    const handleMessage = async (msg: JsonRpcMessage): Promise<void> => {
+      if (msg.method !== "tools/call") { forward(msg); return; }
       const name = msg.params?.name;
       if (typeof name !== "string" || name.trim() === "" || name !== name.trim()) {
-        if (hasId(msg)) sendToClient({ jsonrpc: "2.0", id: msg.id,
-          error: { code: -32602, message: "mcp-gatepost: tools/call params.name must be a non-empty string" } });
+        rpcError(msg, -32602, "mcp-gatepost: tools/call params.name must be a non-empty string");
         return; // fail closed, never forward a call we cannot identify
       }
       const rawArgs = msg.params?.arguments;
-      const args = (rawArgs && typeof rawArgs === "object" && !Array.isArray(rawArgs))
-        ? rawArgs as Record<string, unknown> : {};
-      const call = { tool: name, args };
+      if (rawArgs !== undefined && rawArgs !== null && !isPlainObject(rawArgs)) {
+        // A string/array payload could smuggle unscanned content to a
+        // lenient server. MCP defines arguments as an object; refuse.
+        rpcError(msg, -32602, "mcp-gatepost: tools/call params.arguments must be an object");
+        return;
+      }
+      const call: ToolCall = { tool: name, args: isPlainObject(rawArgs) ? rawArgs : {} };
       const verdict = evaluateCall(opts.policy, call);
 
       if (opts.dryRun) {
-        if (opts.auditPath) auditLog(opts.auditPath, call, verdict, { dryRun: true });
+        audit(call, verdict);
         if (verdict.decision !== "allow") log(`dry-run: would ${verdict.decision} ${name} (${verdict.reasons.join("; ")})`);
-        forward(raw);
+        forward(msg);
         return;
       }
       if (verdict.decision === "allow") {
-        if (opts.auditPath) auditLog(opts.auditPath, call, verdict);
-        forward(raw);
+        if (!audit(call, verdict)) {
+          rpcError(msg, ERR_POLICY_DENIED, "mcp-gatepost: audit log write failed; call denied (fail closed)",
+            { decision: "deny", reasons: ["audit log write failed"] });
+          return;
+        }
+        forward(msg);
         return;
       }
       if (verdict.decision === "confirm" && confirmMode === "allow") {
-        if (opts.auditPath) auditLog(opts.auditPath, call, verdict, { override: "confirm-allowed" });
-        forward(raw);
+        if (!audit(call, verdict, "confirm-allowed")) {
+          rpcError(msg, ERR_POLICY_DENIED, "mcp-gatepost: audit log write failed; call denied (fail closed)",
+            { decision: "deny", reasons: ["audit log write failed"] });
+          return;
+        }
+        forward(msg);
+        return;
+      }
+      if (verdict.decision === "confirm" && confirmMode === "prompt") {
+        const outcome = await confirmer(call, verdict);
+        if (outcome === "approved") {
+          if (!audit(call, verdict, "confirm-approved")) {
+            rpcError(msg, ERR_POLICY_DENIED, "mcp-gatepost: audit log write failed; call denied (fail closed)",
+              { decision: "deny", reasons: ["audit log write failed"] });
+            return;
+          }
+          forward(msg);
+          return;
+        }
+        audit(call, verdict, `confirm-${outcome}`);
+        rpcError(msg, ERR_CONFIRM_REQUIRED,
+          `mcp-gatepost: tool "${name}" requires human confirmation and was not approved (${outcome}). ` +
+          `(${verdict.reasons.join("; ")})`,
+          { decision: "confirm", reasons: verdict.reasons, confirmOutcome: outcome });
         return;
       }
       // deny, or confirm in deny mode: do not forward.
-      if (opts.auditPath) auditLog(opts.auditPath, call, verdict);
-      if (!hasId(msg)) return; // notification: JSON-RPC forbids replying; drop + audit only
+      audit(call, verdict);
       const isConfirm = verdict.decision === "confirm";
-      sendToClient({ jsonrpc: "2.0", id: msg.id, error: {
-        code: isConfirm ? ERR_CONFIRM_REQUIRED : ERR_POLICY_DENIED,
-        message: isConfirm
-          ? `mcp-gatepost: tool "${name}" requires human confirmation, but a stdio proxy has no TTY to ask on. ` +
-            `Remove it from confirmTools, or restart with --confirm-mode allow if you accept the risk. (${verdict.reasons.join("; ")})`
+      rpcError(msg, isConfirm ? ERR_CONFIRM_REQUIRED : ERR_POLICY_DENIED,
+        isConfirm
+          ? `mcp-gatepost: tool "${name}" requires human confirmation. Restart with ` +
+            `--confirm-mode prompt to be asked on the terminal, or remove it from confirmTools. ` +
+            `(${verdict.reasons.join("; ")})`
           : `mcp-gatepost: tool call denied by policy: ${verdict.reasons.join("; ")}`,
-        data: { decision: verdict.decision, reasons: verdict.reasons },
-      }});
+        { decision: verdict.decision, reasons: verdict.reasons });
     };
 
-    const handleLine = (line: string): void => {
+    const handleLine = async (line: string): Promise<void> => {
       if (line.trim() === "") return;
+      if (line.length > MAX_LINE_BYTES) {
+        log(`client message exceeds ${MAX_LINE_BYTES} bytes; dropping it (fail closed)`);
+        sendToClient({ jsonrpc: "2.0", id: null, error: { code: -32700, message: "mcp-gatepost: message too large" } });
+        return;
+      }
       let parsed: unknown;
       try { parsed = JSON.parse(line); }
       catch {
@@ -148,7 +221,7 @@ export function runProxy(opts: ProxyOptions): Promise<number> {
       // individual messages (modern MCP removed batching anyway).
       if (Array.isArray(parsed)) {
         for (const el of parsed) {
-          if (el && typeof el === "object") handleMessage(el as JsonRpcMessage, JSON.stringify(el));
+          if (el && typeof el === "object") await handleMessage(el as JsonRpcMessage);
         }
         return;
       }
@@ -156,7 +229,18 @@ export function runProxy(opts: ProxyOptions): Promise<number> {
         log("dropping non-object client message (fail closed)");
         return;
       }
-      handleMessage(parsed as JsonRpcMessage, line);
+      await handleMessage(parsed as JsonRpcMessage);
+    };
+
+    // Serialize client messages: a confirmation prompt must resolve before
+    // later messages are processed, so approvals can never be applied to
+    // the wrong call and ordering is preserved. Server->client traffic
+    // still flows while a prompt is outstanding.
+    let queue: Promise<void> = Promise.resolve();
+    const enqueue = (line: string) => {
+      queue = queue.then(() => handleLine(line)).catch((e) => {
+        log(`internal error handling client message: ${(e as Error).message} (message dropped, fail closed)`);
+      });
     };
 
     // Manual line splitting: handles CRLF, split chunks and a size cap.
@@ -174,13 +258,15 @@ export function runProxy(opts: ProxyOptions): Promise<number> {
       while ((idx = buffer.indexOf("\n")) !== -1) {
         const line = buffer.slice(0, idx).replace(/\r$/, "");
         buffer = buffer.slice(idx + 1);
-        handleLine(line);
+        enqueue(line);
       }
     });
     input.on("end", () => {
-      if (buffer.trim() !== "") handleLine(buffer.replace(/\r$/, ""));
+      if (buffer.trim() !== "") enqueue(buffer.replace(/\r$/, ""));
       buffer = "";
-      child.stdin!.end(); // let the server shut down cleanly; exit handler resolves
+      // Let queued messages (incl. an outstanding prompt) finish before
+      // closing the server's stdin so it can shut down cleanly.
+      void queue.then(() => { child.stdin!.end(); });
     });
     input.on("error", () => { child.kill("SIGTERM"); });
   });

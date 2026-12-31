@@ -6,7 +6,7 @@ import {
 } from "./index.js";
 import { runProxy } from "./proxy.js";
 
-const VERSION = "0.2.0";
+const VERSION = "1.0.0";
 const HELP = `mcp-gatepost ${VERSION} — local least-privilege policy + audit proxy for MCP tool calls
 
 Usage:
@@ -23,9 +23,11 @@ Usage:
       the policy on every tools/call. Options:
         --audit <file>          append redacted audit entries (JSONL)
         --dry-run               forward everything; log would-deny/confirm
-        --confirm-mode <mode>   deny (default) | allow
-                                A stdio proxy has no TTY, so confirm tools
-                                are refused unless you opt into "allow".
+        --confirm-mode <mode>   deny (default) | prompt | allow
+                                "prompt" asks a human on the controlling
+                                terminal (/dev/tty); timeout or no terminal
+                                denies. "allow" forwards without asking.
+        --confirm-timeout <s>   seconds to wait for an answer (default 30)
 
   mcp-gatepost --help | --version
 `;
@@ -94,6 +96,10 @@ async function main(): Promise<void> {
     if (!call! || typeof call!.tool !== "string" || call!.tool === "") {
       fail('call must look like {"tool":"read_file","args":{...}}');
     }
+    if (call!.args !== undefined &&
+        (typeof call!.args !== "object" || call!.args === null || Array.isArray(call!.args))) {
+      fail('call "args" must be an object, e.g. {"tool":"read_file","args":{"path":"a.ts"}}');
+    }
     const verdict = evaluateCall(policy, call!);
     const auditPath = flagValue(args, "--audit");
     if (auditPath) {
@@ -114,10 +120,16 @@ async function main(): Promise<void> {
     const policyPath = flagValue(opts, "--policy");
     if (!policyPath) fail("proxy requires --policy <policy.json>");
     const confirmMode = flagValue(opts, "--confirm-mode") ?? "deny";
-    if (confirmMode !== "deny" && confirmMode !== "allow") {
-      fail(`--confirm-mode must be "deny" or "allow", got "${confirmMode}"`);
+    if (confirmMode !== "deny" && confirmMode !== "allow" && confirmMode !== "prompt") {
+      fail(`--confirm-mode must be "deny", "prompt" or "allow", got "${confirmMode}"`);
     }
-    const known = new Set(["--policy", "--audit", "--confirm-mode", "--dry-run"]);
+    const timeoutRaw = flagValue(opts, "--confirm-timeout");
+    const confirmTimeoutMs = timeoutRaw === undefined ? undefined : Number(timeoutRaw) * 1000;
+    if (confirmTimeoutMs !== undefined &&
+        (!Number.isFinite(confirmTimeoutMs) || confirmTimeoutMs <= 0 || confirmTimeoutMs > 600_000)) {
+      fail(`--confirm-timeout must be a number of seconds in (0, 600], got "${timeoutRaw}"`);
+    }
+    const known = new Set(["--policy", "--audit", "--confirm-mode", "--confirm-timeout", "--dry-run"]);
     for (const a of opts) {
       if (a.startsWith("--") && !known.has(a)) fail(`unknown proxy option "${a}" (see --help)`);
     }
@@ -127,7 +139,8 @@ async function main(): Promise<void> {
       command: serverCmd[0],
       args: serverCmd.slice(1),
       dryRun: opts.includes("--dry-run"),
-      confirmMode: confirmMode as "deny" | "allow",
+      confirmMode: confirmMode as "deny" | "allow" | "prompt",
+      confirmTimeoutMs,
       auditPath: flagValue(opts, "--audit"),
     });
     process.exit(code);

@@ -5,6 +5,62 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [1.0.0] - 2026-12-31
+
+First stable release. Hardened against the real tool lists of the
+reference filesystem/git/memory/fetch servers, the GitHub MCP server,
+and Playwright MCP (fetched via the GitHub API), plus adversarial
+scenario testing.
+
+### Added
+
+- Interactive confirmation: `--confirm-mode prompt` asks a human on the
+  controlling terminal (`/dev/tty`, `CONIN$`/`CONOUT$` on Windows) with
+  redacted, terminal-sanitized arguments; `--confirm-timeout <seconds>`
+  (default 30). Timeout, EOF, non-`y` answers, and missing terminal all
+  deny (fail closed). Prompts are serialized; stray/late input is
+  discarded. Outcomes are tagged in the audit log
+  (`confirm-approved`/`-rejected`/`-timeout`/`-unavailable`).
+  Library: injectable `confirmer` in `runProxy`, `mcp-gatepost/confirm`
+  and `mcp-gatepost/proxy` subpath exports.
+- Per-server policy profiles in `examples/`: `policy.filesystem.json`,
+  `policy.github.json`, `policy.playwright.json`.
+- Secret-shaped value redaction (`Bearer …`, `sk-…`, `ghp_…`, `AKIA…`,
+  JWTs, private-key blocks, token URL parameters) in verdicts, prompts,
+  and audit logs.
+
+### Changed
+
+- Starter/example policies now match real read-only tool names
+  (`read_text_file`, `list_directory`, `get_file_contents`, …) instead
+  of only `read_file`/`list_dir`, which false-denied legitimate calls.
+- Secret-path patterns cover Windows backslash paths (`.ssh\config`)
+  and spare harmless lookalikes (`.env.example`, `id_rsa.pub` outside
+  `.ssh/`, `credentials-guide.md`).
+- Redaction key matching is per word token: `apiKey`/`auth_token`
+  redact; `monkey`, `keyboard`, `max_tokens`, `author` no longer do.
+- Client messages are re-serialized canonically before forwarding
+  (previously byte-for-byte), eliminating duplicate-JSON-key parser
+  differentials between proxy and server.
+
+### Fixed
+
+- Argument **keys** are now scanned by `denyArgPatterns`, not only
+  values (`{"../.env": true}` previously passed).
+- Scan bounds fail closed: padding arguments past the scan limit or
+  nesting them too deep previously let a denied string through
+  unscanned; such calls are now denied.
+- Non-object `params.arguments` (string/array) is refused instead of
+  being forwarded unscanned.
+- Deeply nested arguments no longer crash redaction (stack overflow);
+  depth/length are capped with truncation markers.
+- Audit-log write failure denies the call instead of crashing the
+  proxy or forwarding unaudited.
+- Oversized single-line messages are dropped even when newline-
+  terminated; client messages are processed serially so confirmation
+  approvals cannot race later calls.
+
+
 ## [0.2.0] - 2026-12-31
 
 Renamed from the working title `mcp-guard` (taken on npm, crowded on
