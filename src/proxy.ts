@@ -201,15 +201,28 @@ export function runProxy(opts: ProxyOptions): Promise<number> {
     const handleMessage = async (msg: JsonRpcMessage): Promise<void> => {
       if (msg.method !== "tools/call") { forward(msg); return; }
       const name = msg.params?.name;
+      // Refusals are audited too: a denied call must never leave no
+      // trace just because it was malformed.
+      const refuseMalformed = (tool: string, args: Record<string, unknown>, message: string): void => {
+        const verdict: Verdict = {
+          decision: "deny",
+          reasons: [message],
+          redactedArgs: evaluateCall({ redactKeys: opts.policy.redactKeys }, { tool, args }).redactedArgs,
+        };
+        const audited = audit({ tool, args }, verdict, "malformed-request");
+        rpcError(msg, -32602, `mcp-gatepost: ${message}`,
+          { decision: "deny", reasons: [message], ...(audited ? {} : { auditFailed: true }) });
+      };
       if (typeof name !== "string" || name.trim() === "" || name !== name.trim()) {
-        rpcError(msg, -32602, "mcp-gatepost: tools/call params.name must be a non-empty string");
+        refuseMalformed(typeof name === "string" && name ? name : "(invalid)", {},
+          "tools/call params.name must be a non-empty string");
         return; // fail closed, never forward a call we cannot identify
       }
       const rawArgs = msg.params?.arguments;
       if (rawArgs !== undefined && rawArgs !== null && !isPlainObject(rawArgs)) {
         // A string/array payload could smuggle unscanned content to a
         // lenient server. MCP defines arguments as an object; refuse.
-        rpcError(msg, -32602, "mcp-gatepost: tools/call params.arguments must be an object");
+        refuseMalformed(name, {}, "tools/call params.arguments must be an object");
         return;
       }
       const call: ToolCall = { tool: name, args: isPlainObject(rawArgs) ? rawArgs : {} };
@@ -250,15 +263,18 @@ export function runProxy(opts: ProxyOptions): Promise<number> {
           forward(msg);
           return;
         }
-        audit(call, verdict, `confirm-${outcome}`);
+        const audited = audit(call, verdict, `confirm-${outcome}`);
         rpcError(msg, ERR_CONFIRM_REQUIRED,
           `mcp-gatepost: tool "${name}" requires human confirmation and was not approved (${outcome}). ` +
           `(${verdict.reasons.join("; ")})`,
-          { decision: "confirm", reasons: verdict.reasons, confirmOutcome: outcome });
+          { decision: "confirm", reasons: verdict.reasons, confirmOutcome: outcome,
+            ...(audited ? {} : { auditFailed: true }) });
         return;
       }
-      // deny, or confirm in deny mode: do not forward.
-      audit(call, verdict);
+      // deny, or confirm in deny mode: do not forward. The refusal is
+      // audited; if that write fails the client is told (auditFailed)
+      // rather than the denial passing silently unrecorded.
+      const audited = audit(call, verdict);
       const isConfirm = verdict.decision === "confirm";
       rpcError(msg, isConfirm ? ERR_CONFIRM_REQUIRED : ERR_POLICY_DENIED,
         isConfirm
@@ -266,7 +282,8 @@ export function runProxy(opts: ProxyOptions): Promise<number> {
             `--confirm-mode prompt to be asked on the terminal, or remove it from confirmTools. ` +
             `(${verdict.reasons.join("; ")})`
           : `mcp-gatepost: tool call denied by policy: ${verdict.reasons.join("; ")}`,
-        { decision: verdict.decision, reasons: verdict.reasons });
+        { decision: verdict.decision, reasons: verdict.reasons,
+          ...(audited ? {} : { auditFailed: true }) });
     };
 
     const handleLine = async (line: string): Promise<void> => {
@@ -288,7 +305,9 @@ export function runProxy(opts: ProxyOptions): Promise<number> {
       // individual messages (modern MCP removed batching anyway).
       if (Array.isArray(parsed)) {
         for (const el of parsed) {
-          if (el && typeof el === "object") await handleMessage(el as JsonRpcMessage);
+          if (el && typeof el === "object" && !Array.isArray(el))
+            await handleMessage(el as JsonRpcMessage);
+          else log("dropping non-object batch element (fail closed)");
         }
         return;
       }

@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { closeSync, fchmodSync, openSync, writeSync } from "node:fs";
 
 export interface Policy {
@@ -394,3 +395,141 @@ export const EXAMPLE_POLICY: Policy = {
     "(^|[/\\\\._-])credentials($|[./\\\\])",
   ],
 };
+
+// ---------------------------------------------------------- trace export
+
+/**
+ * agent-flight-recorder cassette (schema v2) shapes, mirrored structurally
+ * so a gatepost audit log can be diffed with that tool's
+ * diffTraces/diffReport without gatepost depending on it. Denied and
+ * confirm-rejected calls are exported as status:"error" events — never
+ * dropped, never silently turned into allowed calls.
+ */
+export interface GatepostTraceHeader {
+  type: "header";
+  schemaVersion: 2;
+  seqSemantics: "start";
+  traceId: string;
+  createdAt: string;
+}
+export interface GatepostTraceEvent {
+  type: "event";
+  seq: number;
+  startSeq: number;
+  endSeq: number;
+  kind: "mcp";
+  tool: string;
+  matchKey: string;
+  occurrence: number;
+  request: Record<string, unknown>;
+  response: {
+    decision: Decision;
+    reasons: string[];
+    dryRun?: boolean;
+    override?: string;
+  };
+  status: "ok" | "error";
+  durationMs: 0;
+}
+export interface GatepostTrace {
+  header: GatepostTraceHeader;
+  events: GatepostTraceEvent[];
+}
+
+/** Canonical JSON: recursively sorted keys (same scheme as the recorder). */
+export function canonicalJson(value: unknown): string {
+  if (value === null || typeof value !== "object") return JSON.stringify(value) ?? "null";
+  if (Array.isArray(value)) return `[${value.map(canonicalJson).join(",")}]`;
+  const entries = Object.entries(value as Record<string, unknown>)
+    .filter(([, v]) => v !== undefined)
+    .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
+  return `{${entries.map(([k, v]) => `${JSON.stringify(k)}:${canonicalJson(v)}`).join(",")}}`;
+}
+
+/** Parse an audit JSONL file. Throws with the offending line number. */
+export function parseAuditLog(text: string): AuditEntry[] {
+  const entries: AuditEntry[] = [];
+  text.split("\n").forEach((line, i) => {
+    if (!line.trim()) return;
+    let parsed: unknown;
+    try { parsed = JSON.parse(line); }
+    catch (e) { throw new Error(`audit log line ${i + 1}: invalid JSON (${(e as Error).message})`); }
+    const e = parsed as Partial<AuditEntry>;
+    if (!e || typeof e !== "object" || typeof e.tool !== "string" ||
+        (e.decision !== "allow" && e.decision !== "deny" && e.decision !== "confirm"))
+      throw new Error(`audit log line ${i + 1}: not a gatepost audit entry (needs tool + decision)`);
+    entries.push({
+      ts: typeof e.ts === "string" ? e.ts : "",
+      tool: e.tool,
+      decision: e.decision,
+      reasons: Array.isArray(e.reasons) ? e.reasons.filter((r) => typeof r === "string") : [],
+      args: e.args && typeof e.args === "object" && !Array.isArray(e.args) ? e.args : {},
+      ...(e.dryRun ? { dryRun: true } : {}),
+      ...(typeof e.override === "string" ? { override: e.override } : {}),
+    });
+  });
+  return entries;
+}
+
+/**
+ * Convert audit entries to a flight-recorder cassette. `request` is the
+ * redacted argument object and `matchKey` is
+ * sha256(canonical({kind:"mcp", tool, request})) — the recorder's own
+ * fingerprint scheme — so two gatepost audits (or an audit vs a recorded
+ * trace of the same non-secret calls) diff meaningfully: a call that was
+ * allowed in one and denied in the other shows up as a response change,
+ * not as a disappearance.
+ */
+export function auditToTrace(
+  entries: AuditEntry[],
+  opts: { traceId?: string; createdAt?: string } = {},
+): GatepostTrace {
+  const seen = new Map<string, number>();
+  const events = entries.map((entry, seq): GatepostTraceEvent => {
+    const matchKey = createHash("sha256")
+      .update(canonicalJson({ kind: "mcp", tool: entry.tool, request: entry.args }))
+      .digest("hex");
+    const occurrence = seen.get(matchKey) ?? 0;
+    seen.set(matchKey, occurrence + 1);
+    const forwarded = entry.decision === "allow" || entry.dryRun === true ||
+      entry.override === "confirm-allowed" || entry.override === "confirm-approved";
+    return {
+      type: "event",
+      seq, startSeq: seq, endSeq: seq,
+      kind: "mcp",
+      tool: entry.tool,
+      matchKey,
+      occurrence,
+      request: entry.args,
+      response: {
+        decision: entry.decision,
+        reasons: entry.reasons,
+        ...(entry.dryRun ? { dryRun: true } : {}),
+        ...(entry.override ? { override: entry.override } : {}),
+      },
+      // A denied / unapproved-confirm call did not run: error, not ok.
+      status: forwarded ? "ok" : "error",
+      durationMs: 0,
+    };
+  });
+  return {
+    header: {
+      type: "header",
+      schemaVersion: 2,
+      seqSemantics: "start",
+      traceId: opts.traceId ?? `gatepost-audit-${createHash("sha256")
+        .update(entries.map((e) => `${e.ts}:${e.tool}:${e.decision}`).join("\n"))
+        .digest("hex").slice(0, 12)}`,
+      createdAt: opts.createdAt ?? entries[0]?.ts ?? new Date().toISOString(),
+    },
+    events,
+  };
+}
+
+export function auditToTraceJsonl(
+  entries: AuditEntry[],
+  opts: { traceId?: string; createdAt?: string } = {},
+): string {
+  const trace = auditToTrace(entries, opts);
+  return [trace.header, ...trace.events].map((l) => JSON.stringify(l)).join("\n") + "\n";
+}

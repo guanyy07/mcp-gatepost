@@ -83,3 +83,20 @@ test("cli check/init reject unknown flags instead of ignoring them", () => {
   assert.equal(run(["check", policy, call, "extra"]).status, 2);
   assert.equal(run(["init", join(dir, "x.json"), "--bogus"]).status, 2);
 });
+
+test("cli audit-trace converts audit JSONL to cassette JSONL", () => {
+  const dir = mkdtempSync(join(tmpdir(), "gatepost-cli-"));
+  const audit = join(dir, "audit.jsonl");
+  writeFileSync(audit, [
+    JSON.stringify({ ts: "2026-12-31T00:00:00Z", tool: "read_file", decision: "allow", reasons: [], args: { path: "a.ts" } }),
+    JSON.stringify({ ts: "2026-12-31T00:00:01Z", tool: "exec_shell", decision: "deny", reasons: ["deny list"], args: {} }),
+  ].join("\n") + "\n");
+  const res = run(["audit-trace", audit]);
+  assert.equal(res.status, 0, res.stderr);
+  const lines = res.stdout.trim().split("\n").map((l) => JSON.parse(l));
+  assert.equal(lines[0].type, "header");
+  assert.equal(lines[0].schemaVersion, 2);
+  assert.deepEqual(lines.slice(1).map((e) => e.status), ["ok", "error"]);
+  assert.equal(run(["audit-trace", audit, "--bogus"]).status, 2);
+  assert.equal(run(["audit-trace", join(dir, "missing.jsonl")]).status, 2);
+});

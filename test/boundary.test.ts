@@ -4,7 +4,8 @@ import { chmodSync, mkdtempSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
-  auditLog, evaluateCall, hasCatastrophicShape, redactArgs, redactStringValue,
+  auditLog, auditToTrace, auditToTraceJsonl, evaluateCall, hasCatastrophicShape,
+  parseAuditLog, redactArgs, redactStringValue,
   validatePolicy, PolicyError, EXAMPLE_POLICY,
 } from "../src/index.js";
 
@@ -98,4 +99,28 @@ test("boundary: audit log tightens pre-existing 0644 file to 0600", (t) => {
   auditLog(path, { tool: "read_file" },
     { decision: "allow", reasons: [], redactedArgs: {} });
   assert.equal(statSync(path).mode & 0o777, 0o600);
+});
+
+test("boundary: audit log converts to flight-recorder cassette, denials kept as errors", () => {
+  const entries = parseAuditLog([
+    JSON.stringify({ ts: "2026-12-31T00:00:00Z", tool: "read_file", decision: "allow", reasons: ["allowed by policy"], args: { path: "a.ts" } }),
+    JSON.stringify({ ts: "2026-12-31T00:00:01Z", tool: "read_file", decision: "deny", reasons: ["argument matches denied pattern"], args: { path: ".env" } }),
+    JSON.stringify({ ts: "2026-12-31T00:00:02Z", tool: "write_file", decision: "confirm", reasons: ["requires human confirmation"], args: { path: "b.ts" }, override: "confirm-rejected" }),
+    JSON.stringify({ ts: "2026-12-31T00:00:03Z", tool: "read_file", decision: "allow", reasons: ["allowed by policy"], args: { path: "a.ts" } }),
+  ].join("\n"));
+  const trace = auditToTrace(entries);
+  assert.equal(trace.header.type, "header");
+  assert.equal(trace.header.schemaVersion, 2);
+  assert.equal(trace.events.length, 4); // nothing dropped
+  assert.deepEqual(trace.events.map((e) => e.status), ["ok", "error", "error", "ok"]);
+  assert.deepEqual(trace.events.map((e) => e.seq), [0, 1, 2, 3]);
+  // Same tool+args => same matchKey, occurrence increments (recorder scheme).
+  assert.equal(trace.events[0].matchKey, trace.events[3].matchKey);
+  assert.equal(trace.events[3].occurrence, 1);
+  assert.notEqual(trace.events[0].matchKey, trace.events[1].matchKey);
+  assert.equal(trace.events[1].response.decision, "deny");
+  const jsonl = auditToTraceJsonl(entries);
+  assert.equal(jsonl.trim().split("\n").length, 5);
+  assert.throws(() => parseAuditLog("{not json}"), /line 1/);
+  assert.throws(() => parseAuditLog(JSON.stringify({ tool: "x" })), /line 1/);
 });

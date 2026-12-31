@@ -231,3 +231,18 @@ test("proxy logs server-initiated requests and forwards them byte-exact", async 
   assert.ok(out.includes("sampling/createMessage"), "reverse request forwarded");
   assert.ok(err.includes('server-initiated request "sampling/createMessage"'), err);
 });
+
+test("proxy audits malformed tools/call refusals", async () => {
+  const h = startProxy(POLICY);
+  h.send({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "read_file", arguments: "not-an-object" } });
+  const res = await h.next();
+  assert.equal(res.error.code, -32602);
+  h.send({ jsonrpc: "2.0", id: 2, method: "tools/call", params: { arguments: {} } });
+  const res2 = await h.next();
+  assert.equal(res2.error.code, -32602);
+  await h.close();
+  const audit = readFileSync(h.audit, "utf8").trim().split("\n").map((l) => JSON.parse(l));
+  assert.equal(audit.length, 2);
+  assert.ok(audit.every((a) => a.decision === "deny" && a.override === "malformed-request"));
+  assert.equal(audit[0].tool, "read_file");
+});

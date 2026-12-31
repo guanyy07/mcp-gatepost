@@ -133,6 +133,7 @@ mcp-gatepost proxy --policy <policy.json> [--audit audit.jsonl]
                    [--dry-run] [--confirm-mode deny|prompt|allow]
                    [--confirm-timeout <seconds>]
                    -- <server command...>
+mcp-gatepost audit-trace <audit.jsonl | -> [--out trace.jsonl]
 ```
 
 - **`check`** evaluates one call without a server — handy for tuning a
@@ -142,6 +143,16 @@ mcp-gatepost proxy --policy <policy.json> [--audit audit.jsonl]
 - **`proxy`** enforces live. Denied calls never reach the server; the
   client gets a JSON-RPC error (`-32001`, with `data.decision`/`reasons`).
   Denied notifications (no `id`) are dropped and audited, per JSON-RPC.
+- **`audit-trace`** converts an audit log to an
+  [agent-flight-recorder](https://github.com/guanyy07/agent-flight-recorder)
+  cassette (JSONL, schema v2), so gate decisions can be diffed across runs
+  with `diffTraces`/`diffReport`: a call allowed in one run and denied in
+  the next shows up as drift. Denied and unapproved-confirm calls become
+  `status:"error"` events — refusals are recorded, never dropped or
+  silently turned into allowed calls. Malformed `tools/call` refusals are
+  audited too (`override:"malformed-request"`), and if an audit write
+  fails on a denial the client error carries `data.auditFailed:true`
+  instead of the denial passing unrecorded.
 - **`--confirm-mode prompt`** asks a human before confirm tools run. The
   prompt goes to the controlling terminal (`/dev/tty`, or `CONIN$`/`CONOUT$`
   on Windows) — never to stdout, which is the protocol channel:

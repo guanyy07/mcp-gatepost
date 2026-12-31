@@ -13,6 +13,13 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   (200k-key argument: ~800ms → ~130ms, still fails closed; audit copy
   carries a `[TRUNCATED]` marker). Regex and sensitive-key caches are
   size-capped.
+- Refusal auditing + trace export: malformed `tools/call` refusals are
+  now audited (`override:"malformed-request"`), audit-write failure on a
+  denial is surfaced to the client as `data.auditFailed:true`, and the
+  new `audit-trace` command (plus `auditToTrace`/`parseAuditLog` API)
+  converts an audit log to an agent-flight-recorder cassette (schema v2)
+  for `diffTraces`/`diffReport`. Denied/unapproved calls export as
+  `status:"error"` events; nothing is dropped or silently allowed.
 - Redaction coverage: URL userinfo / connection strings
   (`postgres://user:pass@host`), `Authorization: Basic`, `Cookie:` headers,
   Google API keys (`AIza...`), npm tokens, and sensitive assignments

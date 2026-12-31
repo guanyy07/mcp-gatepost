@@ -1,7 +1,8 @@
 #!/usr/bin/env node
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import {
-  auditLog, evaluateCall, validatePolicy, PolicyError, EXAMPLE_POLICY,
+  auditLog, auditToTraceJsonl, ensureAuditFile, evaluateCall, parseAuditLog,
+  validatePolicy, PolicyError, EXAMPLE_POLICY,
   type Policy, type ToolCall,
 } from "./index.js";
 import { runProxy } from "./proxy.js";
@@ -28,6 +29,12 @@ Usage:
                                 terminal (/dev/tty); timeout or no terminal
                                 denies. "allow" forwards without asking.
         --confirm-timeout <s>   seconds to wait for an answer (default 30)
+
+  mcp-gatepost audit-trace <audit.jsonl | -> [--out trace.jsonl]
+      Convert an audit log to an agent-flight-recorder cassette (JSONL,
+      schema v2) so it can be diffed with diffTraces/diffReport. Denied
+      and unapproved-confirm calls become status:"error" events; nothing
+      is dropped. Output goes to stdout unless --out is given.
 
   mcp-gatepost --help | --version
 `;
@@ -153,6 +160,36 @@ async function main(): Promise<void> {
       auditPath: flagValue(opts, "--audit"),
     });
     process.exit(code);
+  }
+
+  if (cmd === "audit-trace") {
+    const [, auditPath] = args;
+    if (!auditPath) fail("usage: mcp-gatepost audit-trace <audit.jsonl | -> [--out trace.jsonl]");
+    for (let i = 2; i < args.length; i++) {
+      if (args[i] === "--out") { i++; continue; }
+      fail(`unknown audit-trace argument "${args[i]}" (usage: audit-trace <audit.jsonl | -> [--out trace.jsonl])`);
+    }
+    let raw: string;
+    if (auditPath === "-") {
+      raw = readFileSync(0, "utf8");
+    } else {
+      try { raw = readFileSync(auditPath, "utf8"); }
+      catch (e) { fail(`cannot read audit log "${auditPath}": ${(e as Error).message}`); }
+    }
+    let jsonl: string;
+    try { jsonl = auditToTraceJsonl(parseAuditLog(raw!)); }
+    catch (e) { fail((e as Error).message); }
+    const outPath = flagValue(args, "--out");
+    if (outPath) {
+      try {
+        ensureAuditFile(outPath); // 0600: trace carries redacted args
+        writeFileSync(outPath, jsonl!);
+      } catch (e) { fail(`cannot write trace "${outPath}": ${(e as Error).message}`); }
+      console.log(`wrote ${outPath}`);
+    } else {
+      process.stdout.write(jsonl!);
+    }
+    return;
   }
 
   fail(`unknown command "${cmd}" (see --help)`);
