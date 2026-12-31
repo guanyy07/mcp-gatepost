@@ -31,6 +31,14 @@ Usage:
                                 terminal (/dev/tty); timeout or no terminal
                                 denies. "allow" forwards without asking.
         --confirm-timeout <s>   seconds to wait for an answer (default 30)
+        --env-allow <names>     comma-separated env vars the server child
+                                may inherit (repeatable). With this (or
+                                --env-minimal) the child gets only a small
+                                baseline (PATH/HOME/locale/temp/Windows
+                                system vars) plus the named vars — parent
+                                secrets are NOT inherited. Without it the
+                                child inherits the full environment.
+        --env-minimal           baseline-only child environment
 
   mcp-gatepost fingerprint <tools.json | ->
       Fingerprint a tools/list result ({"tools":[...]}, a bare array, or a
@@ -158,9 +166,22 @@ async function main(): Promise<void> {
         (!Number.isFinite(confirmTimeoutMs) || confirmTimeoutMs <= 0 || confirmTimeoutMs > 600_000)) {
       fail(`--confirm-timeout must be a number of seconds in (0, 600], got "${timeoutRaw}"`);
     }
-    const known = new Set(["--policy", "--audit", "--confirm-mode", "--confirm-timeout", "--dry-run", "--shadow"]);
+    const known = new Set(["--policy", "--audit", "--confirm-mode", "--confirm-timeout", "--dry-run", "--shadow", "--env-allow", "--env-minimal"]);
     for (const a of opts) {
       if (a.startsWith("--") && !known.has(a)) fail(`unknown proxy option "${a}" (see --help)`);
+    }
+    const envAllow: string[] = [];
+    let envRestricted = opts.includes("--env-minimal");
+    for (let i = 0; i < opts.length; i++) {
+      if (opts[i] !== "--env-allow") continue;
+      const value = opts[i + 1];
+      if (!value || value.startsWith("--")) fail("--env-allow requires a value (e.g. --env-allow GITHUB_TOKEN,HOME)");
+      for (const name of value.split(",").map((n) => n.trim()).filter(Boolean)) {
+        if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(name))
+          fail(`--env-allow: invalid environment variable name "${name}"`);
+        envAllow.push(name);
+      }
+      envRestricted = true;
     }
     const policy = loadPolicy(policyPath!);
     const code = await runProxy({
@@ -171,6 +192,7 @@ async function main(): Promise<void> {
       confirmMode: confirmMode as "deny" | "allow" | "prompt",
       confirmTimeoutMs,
       auditPath: flagValue(opts, "--audit"),
+      envAllow: envRestricted ? envAllow : undefined,
     });
     process.exit(code);
   }

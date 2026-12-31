@@ -208,6 +208,7 @@ mcp-gatepost check <policy.json> <call.json | -> [--audit audit.jsonl]
 mcp-gatepost proxy --policy <policy.json> [--audit audit.jsonl]
                    [--shadow] [--confirm-mode deny|prompt|allow]
                    [--confirm-timeout <seconds>]
+                   [--env-allow NAME[,NAME...]] [--env-minimal]
                    -- <server command...>
 mcp-gatepost fingerprint <tools.json | ->
 mcp-gatepost audit-verify <audit.jsonl | ->
@@ -258,6 +259,14 @@ mcp-gatepost audit-trace <audit.jsonl | -> [--out trace.jsonl]
   forwards them without asking and tags the audit entry
   `override: "confirm-allowed"` — only when you have reviewed the confirm
   list and accept those tools running.
+- **`--env-allow NAME[,NAME...]`** (repeatable) / **`--env-minimal`**
+  restrict the server child's environment. By default the child inherits
+  your full environment — every API key and token in it. With either
+  flag it receives only a small baseline (`PATH`, `HOME`, locale, temp
+  dir, Windows system vars) plus the names you list, so e.g.
+  `--env-allow GITHUB_TOKEN` gives a GitHub server its token and nothing
+  else. Malformed names fail closed (exit 2, server never starts).
+  Library: `envAllow: string[]` / `buildChildEnv(allow, source?)`.
 - **`--shadow`** (alias `--dry-run`) is the audit-only rollout mode:
   everything is forwarded — including would-deny calls and drifted
   `tools/list` responses — and the audit log records what enforcement
@@ -401,7 +410,7 @@ signal/EOF forwarding so servers don't orphan.
 - [ ] Method allowlist beyond `tools/call` (`resources/read`, …)
 - [ ] Per-server policies when proxying several servers
 - [ ] Response/output inspection and redaction
-- [ ] Environment allowlist for the server child
+- [x] Environment allowlist for the server child (`--env-allow`/`--env-minimal`)
 - [ ] Out-of-band confirmation (webhook / OS dialog) for GUI clients
 - [ ] Audit replay / report viewer
 - Non-goals (won't do): OAuth/RBAC, multi-tenant gateway, HTTP/SSE

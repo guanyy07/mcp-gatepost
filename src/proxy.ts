@@ -40,6 +40,37 @@ export interface ProxyOptions {
   /** Diagnostics only — stdout is the protocol channel and must stay pure. */
   log?: (msg: string) => void;
   env?: NodeJS.ProcessEnv;
+  /**
+   * Environment allowlist for the server child. When set (even empty),
+   * the child receives only BASELINE_ENV names plus these names, copied
+   * from `env`/`process.env` — secrets in the parent environment (API
+   * keys, tokens) are not inherited. When unset, legacy behaviour:
+   * the child inherits the full environment. An explicit `env` object
+   * is used as the source and still filtered when this is set.
+   */
+  envAllow?: string[];
+}
+
+/** Names a child needs to start at all (PATH lookup, locale, temp, Windows). */
+export const BASELINE_ENV = [
+  "PATH", "HOME", "USER", "LOGNAME", "LANG", "LC_ALL", "LC_CTYPE",
+  "TERM", "TMPDIR", "TZ", "SHELL",
+  "SystemRoot", "windir", "COMSPEC", "PATHEXT", "USERPROFILE",
+  "APPDATA", "LOCALAPPDATA", "TEMP", "TMP", "NUMBER_OF_PROCESSORS",
+] as const;
+
+const ENV_NAME = /^[A-Za-z_][A-Za-z0-9_]*$/;
+
+/** Filter `source` down to baseline + allowlisted names. Throws on a bad name. */
+export function buildChildEnv(
+  allow: string[], source: NodeJS.ProcessEnv = process.env,
+): NodeJS.ProcessEnv {
+  for (const name of allow)
+    if (!ENV_NAME.test(name)) throw new Error(`invalid environment variable name "${name}"`);
+  const keep = new Set<string>([...BASELINE_ENV, ...allow]);
+  const out: NodeJS.ProcessEnv = {};
+  for (const name of keep) if (source[name] !== undefined) out[name] = source[name];
+  return out;
 }
 
 const MAX_LINE_BYTES = 10 * 1024 * 1024;
@@ -90,9 +121,12 @@ export function runProxy(opts: ProxyOptions): Promise<number> {
     let child: ChildProcess;
     try {
       // No shell: the server command is operator-supplied argv, never a string to interpret.
+      const childEnv = opts.envAllow !== undefined
+        ? buildChildEnv(opts.envAllow, opts.env ?? process.env)
+        : (opts.env ?? process.env);
       child = spawn(opts.command, opts.args ?? [], {
         stdio: ["pipe", "pipe", "inherit"],
-        env: opts.env ?? process.env,
+        env: childEnv,
       });
     } catch (e) {
       log(`failed to start server command "${opts.command}": ${(e as Error).message}`);

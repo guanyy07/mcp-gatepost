@@ -5,6 +5,13 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [1.1.0] - Unreleased (npm publish pending Trusted Publishing setup; npm latest is 1.0.0)
 
+- Environment allowlist for the server child: `--env-allow NAME[,NAME...]`
+  (repeatable) and `--env-minimal` stop the MCP server inheriting the
+  parent's full environment (every API key/token in it); the child gets
+  a small baseline (PATH/HOME/locale/temp/Windows system vars) plus the
+  named vars. Malformed names fail closed. Library: `envAllow` option +
+  `buildChildEnv`. Default (no flag) keeps full inheritance for compat.
+
 - Fixed: a `tools/list` response larger than the 1 MiB fingerprint scan
   cap was streamed to the client unexamined, so a rug-pulling server
   could bypass `pinnedTools` by padding a description past the cap. In
