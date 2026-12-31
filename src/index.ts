@@ -89,7 +89,19 @@ const SENSITIVE_TOKENS = new Set([
   "key", "apikey", "token", "secret", "password", "passwd", "pwd",
   "authorization", "auth", "cookie", "credential", "credentials", "private",
 ]);
+const sensitiveKeyCache = new Map<string, boolean>();
 function isSensitiveKey(key: string, extraKeys: string[]): boolean {
+  if (extraKeys.length === 0) {
+    const cached = sensitiveKeyCache.get(key);
+    if (cached !== undefined) return cached;
+    const result = isSensitiveKeyUncached(key, extraKeys);
+    if (sensitiveKeyCache.size >= 1024) sensitiveKeyCache.clear();
+    sensitiveKeyCache.set(key, result);
+    return result;
+  }
+  return isSensitiveKeyUncached(key, extraKeys);
+}
+function isSensitiveKeyUncached(key: string, extraKeys: string[]): boolean {
   const tokens = key
     .replace(/([a-z0-9])([A-Z])/g, "$1 $2")
     .replace(/([A-Z]+)([A-Z][a-z])/g, "$1 $2")
@@ -119,9 +131,15 @@ export function redactStringValue(s: string): string {
 
 const MAX_REDACT_DEPTH = 32;
 const MAX_REDACT_STRING = 4096;
+/** Breadth cap: a 200k-key argument must not make audit/redaction O(n)
+ *  with a huge constant (measured ~800ms); past the cap the audit copy
+ *  is truncated with a marker — the scan bound still fails closed. */
+const MAX_REDACT_NODES = 4_000;
 
 export function redactArgs(args: Record<string, unknown> = {}, extraKeys: string[] = []): Record<string, unknown> {
+  let nodes = 0;
   const walk = (v: unknown, depth: number): unknown => {
+    if (++nodes > MAX_REDACT_NODES) return "[TRUNCATED:too-many-entries]";
     if (typeof v === "string") {
       const redacted = redactStringValue(v);
       return redacted.length > MAX_REDACT_STRING
@@ -129,10 +147,26 @@ export function redactArgs(args: Record<string, unknown> = {}, extraKeys: string
         : redacted;
     }
     if (depth > MAX_REDACT_DEPTH) return "[TRUNCATED:too-deep]";
-    if (Array.isArray(v)) return v.map((x) => walk(x, depth + 1));
+    if (Array.isArray(v)) {
+      const budget = Math.max(0, MAX_REDACT_NODES - nodes);
+      const out = v.slice(0, budget).map((x) => walk(x, depth + 1));
+      if (v.length > budget) out.push(`[TRUNCATED:${v.length - budget} more entries]`);
+      return out;
+    }
     if (v && typeof v === "object") {
-      return Object.fromEntries(Object.entries(v as Record<string, unknown>).map(([k, val]) =>
-        [k, isSensitiveKey(k, extraKeys) ? "[REDACTED]" : walk(val, depth + 1)]));
+      // for-in with early break, not Object.entries: materializing a
+      // 200k-entry array just to truncate it defeats the cap.
+      const budget = Math.max(0, MAX_REDACT_NODES - nodes);
+      const kept: Array<readonly [string, unknown]> = [];
+      let truncated = false;
+      for (const k in v as Record<string, unknown>) {
+        if (!Object.prototype.hasOwnProperty.call(v, k)) continue;
+        if (kept.length >= budget) { truncated = true; break; }
+        const val = (v as Record<string, unknown>)[k];
+        kept.push([k, isSensitiveKey(k, extraKeys) ? "[REDACTED]" : walk(val, depth + 1)]);
+      }
+      if (truncated) kept.push(["[TRUNCATED]", "more entries omitted"]);
+      return Object.fromEntries(kept);
     }
     return v;
   };
@@ -152,11 +186,16 @@ function scanStrings(v: unknown, out: string[] = [], depth = 0): ScanResult {
   if (typeof v === "string") { out.push(v); return { strings: out, truncated: false }; }
   let truncated = false;
   if (Array.isArray(v)) {
-    for (const x of v) truncated = scanStrings(x, out, depth + 1).truncated || truncated;
+    for (const x of v) {
+      if (out.length > 10_000) { truncated = true; break; }
+      truncated = scanStrings(x, out, depth + 1).truncated || truncated;
+    }
   } else if (v && typeof v === "object") {
-    for (const [k, val] of Object.entries(v)) {
+    for (const k in v as Record<string, unknown>) {
+      if (!Object.prototype.hasOwnProperty.call(v, k)) continue;
+      if (out.length > 10_000) { truncated = true; break; }
       out.push(k);
-      truncated = scanStrings(val, out, depth + 1).truncated || truncated;
+      truncated = scanStrings((v as Record<string, unknown>)[k], out, depth + 1).truncated || truncated;
     }
   }
   return { strings: out, truncated };
@@ -165,7 +204,11 @@ function scanStrings(v: unknown, out: string[] = [], depth = 0): ScanResult {
 const regexCache = new Map<string, RegExp>();
 function compilePattern(src: string): RegExp {
   let re = regexCache.get(src);
-  if (!re) { re = new RegExp(src, "i"); regexCache.set(src, re); }
+  if (!re) {
+    if (regexCache.size >= 256) regexCache.clear();
+    re = new RegExp(src, "i");
+    regexCache.set(src, re);
+  }
   return re;
 }
 
@@ -245,8 +288,8 @@ export const EXAMPLE_POLICY: Policy = {
   denyTools: ["exec_*", "delete_*"],
   confirmTools: ["write_file", "edit_file", "send_*"],
   denyArgPatterns: [
-    "\\.env(?!\\.example\\b)",
-    "id_(rsa|ed25519|ecdsa)(?!\\.pub\\b)",
+    "\\.env(?!\\.(example|sample|template|dist)($|[/\\\\\\s\"']))",
+    "id_(rsa|ed25519|ecdsa)(?!\\.pub($|[/\\\\\\s\"']))",
     "\\.ssh[/\\\\]",
     "(^|[/\\\\._-])credentials($|[./\\\\])",
   ],

@@ -19,7 +19,8 @@
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "start": "node dist/src/cli.js",
     "prepublishOnly": "npm test",
-    "prepare": "npm run build"
+    "prepare": "npm run build",
+    "demo": "npm run build && node scripts/demo.mjs"
   },
   "engines": {
     "node": ">=20"

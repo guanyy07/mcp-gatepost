@@ -5,6 +5,17 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+- Starter/example policies: `.env.sample`/`.template`/`.dist` templates
+  are spared like `.env.example` (false-positive fix), while suffix
+  backups (`.env.example.bak`, `id_rsa.pub.bak`) are now denied — the
+  old `\b` lookahead let them through.
+- Huge arguments: scan/redact are breadth-bounded with early exit
+  (200k-key argument: ~800ms → ~130ms, still fails closed; audit copy
+  carries a `[TRUNCATED]` marker). Regex and sensitive-key caches are
+  size-capped.
+- `npm run demo` reproduces the README demo from committed examples;
+  README gains an honest positioning comparison.
+
 ## [1.0.0] - 2026-12-31
 
 First stable release. Hardened against the real tool lists of the

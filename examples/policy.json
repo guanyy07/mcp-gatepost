@@ -2,5 +2,5 @@
   "allowTools": ["read_*", "list_*", "search_*", "get_*", "directory_tree", "write_file", "edit_file", "send_*"],
   "denyTools": ["exec_*", "delete_*"],
   "confirmTools": ["write_file", "edit_file", "send_*"],
-  "denyArgPatterns": ["\\.env(?!\\.example\\b)", "id_(rsa|ed25519|ecdsa)(?!\\.pub\\b)", "\\.ssh[/\\\\]", "(^|[/\\\\._-])credentials($|[./\\\\])"]
+  "denyArgPatterns": ["\\.env(?!\\.(example|sample|template|dist)($|[/\\\\\\s\"']))", "id_(rsa|ed25519|ecdsa)(?!\\.pub($|[/\\\\\\s\"']))", "\\.ssh[/\\\\]", "(^|[/\\\\._-])credentials($|[./\\\\])"]
 }

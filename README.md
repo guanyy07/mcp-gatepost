@@ -54,7 +54,7 @@ $ mcp-gatepost check examples/policy.json examples/call.denied.json
 {
   "decision": "deny",
   "reasons": [
-    "argument matches denied pattern /id_(rsa|ed25519|ecdsa)(?!\\.pub\\b)/i"
+    "argument matches denied pattern /id_(rsa|ed25519|ecdsa)(?!\\.pub($|[/\\\\\\s\"']))/i"
   ],
   "redactedArgs": {
     "path": "/home/you/.ssh/id_rsa"
@@ -72,8 +72,8 @@ $ echo $?
   "denyTools": ["exec_*", "delete_*"],
   "confirmTools": ["write_file", "edit_file", "send_*"],
   "denyArgPatterns": [
-    "\\.env(?!\\.example\\b)",
-    "id_(rsa|ed25519|ecdsa)(?!\\.pub\\b)",
+    "\\.env(?!\\.(example|sample|template|dist)($|[/\\\\\\s\"']))",
+    "id_(rsa|ed25519|ecdsa)(?!\\.pub($|[/\\\\\\s\"']))",
     "\\.ssh[/\\\\]",
     "(^|[/\\\\._-])credentials($|[./\\\\])"
   ],
@@ -98,7 +98,8 @@ the proxy never starts with a policy it didn't understand.
 starter policy above covers the common read-only prefixes of the reference
 filesystem server (`read_text_file`, `list_directory`, `search_files`) and
 the GitHub server (`get_file_contents`, `search_code`), and its patterns
-spare harmless lookalikes (`.env.example`, `id_rsa.pub` outside `.ssh/`,
+spare harmless lookalikes (`.env.example`/`.sample`/`.template`/`.dist`,
+`id_rsa.pub` outside `.ssh/` — but not `.env.example.bak` backups,
 `credentials-guide.md`) while covering Windows paths (`.ssh\config`).
 Ready-made profiles in [`examples/`](examples/), built from the real tool
 lists of those servers:
@@ -206,6 +207,42 @@ const verdict = evaluateCall(policy, { tool: "read_file", args: { path: "a.ts" }
 `runProxy` is exported from `mcp-gatepost/proxy` (accepts an injectable
 `confirmer` for custom UIs), and the terminal confirmer from
 `mcp-gatepost/confirm`.
+
+## Demo (reproducible)
+
+`npm run demo` runs `check` against the committed examples and asserts
+the documented exit codes — actual output:
+
+```text
+$ mcp-gatepost check examples/policy.json examples/call.read.json  # exit 0
+{ "decision": "allow", "reasons": ["allowed by policy"], "redactedArgs": { "path": "src/index.ts" } }
+$ mcp-gatepost check examples/policy.json examples/call.denied.json  # exit 1
+{ "decision": "deny", "reasons": ["argument matches denied pattern /id_(rsa|ed25519|ecdsa)(?!\\.pub($|[/\\\\\\s\"']))/i"], "redactedArgs": { "path": "/home/you/.ssh/id_rsa" } }
+$ mcp-gatepost check examples/policy.json examples/call.confirm.json  # exit 3
+{ "decision": "confirm", "reasons": ["tool \"write_file\" requires human confirmation"], "redactedArgs": { "path": "notes.md", "content": "hello" } }
+demo ok: allow / deny / confirm all match the documented exit codes
+```
+
+(JSON pretty-printed by the CLI; compacted here for width.)
+
+## How it compares (positioning, not a shootout)
+
+MCP security tooling splits by where the checkpoint sits. This table
+is about fit, not rank, and makes no claims about other projects'
+current feature sets — check their docs.
+
+| | mcp-gatepost | Gateway / guardian-style MCP proxies | Server-side auth (OAuth/RBAC in the MCP server) | OS sandbox / container |
+|---|---|---|---|---|
+| Checkpoint | local stdio, between your client and one server | network gateway in front of remote servers | inside the server | process/filesystem boundary |
+| Policy | allowlist + deny patterns + terminal confirm | centralized policy, multi-tenant controls | per-user scopes | syscall/FS restrictions |
+| Human confirm | terminal prompt per write call | varies (often approval workflows) | usually none per call | none |
+| Audit | local redacted JSONL | centralized logs | server logs | OS logs |
+| Cost to adopt | zero deps, one config change | deploy + operate a gateway | server must implement it | packaging/isolation work |
+| Not for | fleets, remote HTTP MCP, multi-user policy | a single laptop setup (overkill) | untrusted/prompt-injected local agent | tool-semantic decisions ("ask before send") |
+
+If you run remote MCP servers for a team, a gateway or server-side
+auth is the right layer; gatepost is the seatbelt for a local agent
+with local tools. They compose.
 
 ## Threat model & limitations
 
