@@ -13,6 +13,26 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   (200k-key argument: ~800ms → ~130ms, still fails closed; audit copy
   carries a `[TRUNCATED]` marker). Regex and sensitive-key caches are
   size-capped.
+- Redaction coverage: URL userinfo / connection strings
+  (`postgres://user:pass@host`), `Authorization: Basic`, `Cookie:` headers,
+  Google API keys (`AIza...`), npm tokens, and sensitive assignments
+  embedded in string values (`API_KEY=...`, `password: ...`,
+  `--password ...`) are now redacted in verdicts/audit; a secret used as
+  an argument key is redacted too.
+- `denyArgPatterns` with catastrophic-backtracking shapes (`(a+)+`,
+  `(a|aa)+`, `([a-z]+)*`) are rejected by `validatePolicy` with a rewrite
+  hint, and `evaluateCall` denies (never throws or hangs) on invalid or
+  catastrophic patterns when library callers bypass validation. A single
+  argument string over 256 KiB fails closed like the count bound.
+- Audit log: a pre-existing world-readable (0644) audit file is tightened
+  to 0600 on open/write (the `mode` option only applied at creation).
+- Proxy stability: backpressure on both directions and a bounded client
+  backlog while a confirmation prompt is outstanding; client-output
+  errors (EPIPE) stop the server cleanly instead of crashing;
+  server-initiated requests (sampling/elicitation/roots) are logged for
+  visibility while still forwarded (client capabilities govern them).
+- CLI `check`/`init` reject unknown flags/arguments instead of silently
+  ignoring typos.
 - `npm run demo` reproduces the README demo from committed examples;
   README gains an honest positioning comparison.
 

@@ -69,6 +69,10 @@ async function main(): Promise<void> {
   if (cmd === "--version" || cmd === "-v") { console.log(VERSION); return; }
 
   if (cmd === "init") {
+    for (const a of args.slice(1))
+      if (a.startsWith("--") && a !== "--force") fail(`unknown init option "${a}" (see --help)`);
+    if (args.slice(1).filter((a) => !a.startsWith("--")).length > 1)
+      fail("usage: mcp-gatepost init [path] [--force]");
     const path = args.find((a, i) => i > 0 && !a.startsWith("--")) ?? "mcp-gatepost.policy.json";
     if (existsSync(path) && !args.includes("--force")) {
       fail(`"${path}" already exists (use --force to overwrite)`);
@@ -82,6 +86,11 @@ async function main(): Promise<void> {
   if (cmd === "check") {
     const [, policyPath, callPath] = args;
     if (!policyPath || !callPath) fail("usage: mcp-gatepost check <policy.json> <call.json | -> [--audit audit.jsonl]");
+    // Strict: a typo'd flag must not be silently ignored.
+    for (let i = 3; i < args.length; i++) {
+      if (args[i] === "--audit") { i++; continue; }
+      fail(`unknown check argument "${args[i]}" (usage: check <policy.json> <call.json | -> [--audit audit.jsonl])`);
+    }
     const policy = loadPolicy(policyPath);
     let rawCall: string;
     if (callPath === "-") {

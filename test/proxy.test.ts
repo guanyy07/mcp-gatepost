@@ -193,3 +193,41 @@ test("proxy rejects non-object arguments and duplicate-key tricks", async () => 
   const seen = existsSync(h.serverLog) ? readFileSync(h.serverLog, "utf8") : "";
   assert.ok(!seen.includes("tools/call"), "no ungated tools/call reached the server");
 });
+
+test("proxy logs server-initiated requests and forwards them byte-exact", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "gatepost-rev-"));
+  const policyPath = join(dir, "policy.json");
+  const serverPath = join(dir, "server.mjs");
+  writeFileSync(policyPath, JSON.stringify({ allowTools: ["read_file"] }));
+  writeFileSync(serverPath, `
+    import readline from "node:readline";
+    const rl = readline.createInterface({ input: process.stdin });
+    rl.on("line", (line) => {
+      const req = JSON.parse(line);
+      if (req.method === "initialize") {
+        process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: 99,
+          method: "sampling/createMessage", params: { messages: [] } }) + "\\n");
+        process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: req.id,
+          result: { protocolVersion: "2025-06-18", capabilities: {},
+            serverInfo: { name: "rev", version: "0" } } }) + "\\n");
+      }
+    });
+  `);
+  const proc = spawn(process.execPath,
+    [CLI, "proxy", "--policy", policyPath, "--", process.execPath, serverPath],
+    { stdio: ["pipe", "pipe", "pipe"] });
+  let out = "";
+  let err = "";
+  proc.stdout!.setEncoding("utf8");
+  proc.stdout!.on("data", (c: string) => { out += c; });
+  proc.stderr!.setEncoding("utf8");
+  proc.stderr!.on("data", (c: string) => { err += c; });
+  proc.stdin!.write(JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize", params: {} }) + "\n");
+  const deadline = Date.now() + 5000;
+  while (!out.includes('"id":1') && Date.now() < deadline)
+    await new Promise((r) => setTimeout(r, 25));
+  proc.stdin!.end();
+  await new Promise((r) => proc.on("exit", r));
+  assert.ok(out.includes("sampling/createMessage"), "reverse request forwarded");
+  assert.ok(err.includes('server-initiated request "sampling/createMessage"'), err);
+});

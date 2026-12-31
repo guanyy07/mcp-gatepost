@@ -71,3 +71,15 @@ test("cli check: friendly errors for bad policy / missing files", () => {
   assert.equal(badCall.status, 2);
   assert.match(badCall.stderr, /not valid JSON/);
 });
+
+test("cli check/init reject unknown flags instead of ignoring them", () => {
+  const dir = mkdtempSync(join(tmpdir(), "gatepost-cli-"));
+  const policy = join(dir, "p.json");
+  const call = join(dir, "c.json");
+  writeFileSync(policy, JSON.stringify({ allowTools: ["read_file"] }));
+  writeFileSync(call, JSON.stringify({ tool: "read_file", args: {} }));
+  assert.equal(run(["check", policy, call]).status, 0);
+  assert.equal(run(["check", policy, call, "--bogus"]).status, 2);
+  assert.equal(run(["check", policy, call, "extra"]).status, 2);
+  assert.equal(run(["init", join(dir, "x.json"), "--bogus"]).status, 2);
+});

@@ -1,4 +1,4 @@
-import { appendFileSync } from "node:fs";
+import { closeSync, fchmodSync, openSync, writeSync } from "node:fs";
 
 export interface Policy {
   /** If set, only these tools may run (least-privilege allowlist). Empty = deny all. */
@@ -66,11 +66,61 @@ export function validatePolicy(input: unknown): Policy {
       if (key === "denyArgPatterns") {
         try { new RegExp(entry, "i"); }
         catch (e) { problems.push(`${at} "${entry}" is not a valid regex: ${(e as Error).message}`); }
+        if (hasCatastrophicShape(entry)) {
+          problems.push(
+            `${at} "${entry}" has a nested-quantifier shape (e.g. (a+)+, (a|aa)+) that can ` +
+            `backtrack exponentially on attacker-controlled arguments; rewrite it without ` +
+            `quantifying a group that itself contains a quantifier or overlapping alternatives`,
+          );
+        }
       }
     });
   }
   if (problems.length) throw new PolicyError(problems);
   return obj as Policy;
+}
+
+/**
+ * Heuristic catastrophic-backtracking detector for denyArgPatterns: a
+ * quantified group whose body itself contains a quantifier ((a+)+,
+ * ([a-z]+)*) or overlapping alternatives ((a|aa)+, (foo|foobar)+).
+ * Arguments are attacker-controlled, so one such pattern can hang the
+ * proxy on a 30-character string. Conservative: distinct-branch groups
+ * like (foo|bar)+ and unquantified groups pass.
+ */
+export function hasCatastrophicShape(src: string): boolean {
+  interface Frame { body: string; hasQuantifier: boolean; branches: string[]; cur: string }
+  const stack: Frame[] = [{ body: "", hasQuantifier: false, branches: [], cur: "" }];
+  const top = () => stack[stack.length - 1];
+  let inClass = false;
+  for (let i = 0; i < src.length; i++) {
+    const c = src[i];
+    if (c === "\\") { top().cur += src.slice(i, i + 2); i++; continue; }
+    if (inClass) { top().cur += c; if (c === "]") inClass = false; continue; }
+    if (c === "[") { inClass = true; top().cur += c; continue; }
+    if (c === "(") { stack.push({ body: "", hasQuantifier: false, branches: [], cur: "" }); continue; }
+    if (c === "|") { top().branches.push(top().cur); top().cur = ""; continue; }
+    if (c === ")") {
+      const frame = stack.pop()!;
+      frame.branches.push(frame.cur);
+      const next = src[i + 1] ?? "";
+      const quantified = next === "+" || next === "*" || next === "{";
+      if (quantified && frame.hasQuantifier) return true;
+      if (quantified && frame.branches.length > 1) {
+        const branches = frame.branches.map((b) => b.replace(/^\?[:=!]|^\?<[^>]+>/, ""));
+        for (let a = 0; a < branches.length; a++)
+          for (let b = 0; b < branches.length; b++)
+            if (a !== b && branches[a] && branches[b].startsWith(branches[a])) return true;
+      }
+      if (stack.length === 0) stack.push({ body: "", hasQuantifier: false, branches: [], cur: "" });
+      if (quantified || frame.hasQuantifier) top().hasQuantifier = true;
+      top().cur += "()";
+      continue;
+    }
+    if (c === "+" || c === "*" || c === "{" || c === "?") top().hasQuantifier = true;
+    top().cur += c;
+  }
+  return false;
 }
 
 function matches(pattern: string, tool: string): boolean {
@@ -122,6 +172,18 @@ const SECRET_VALUE_PATTERNS: Array<[RegExp, string]> = [
   [/\bxox[baprs]-[A-Za-z0-9-]{10,}/g, "[REDACTED:slack-token]"],
   [/\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{5,}/g, "[REDACTED:jwt]"],
   [/([?&](?:access_token|api_key|apikey|token|secret|password)=)[^&\s"']+/gi, "$1[REDACTED]"],
+  // URL userinfo / connection strings: scheme://user:password@host
+  [/([a-z][a-z0-9+.-]*:\/\/[^/\s:@"']+:)[^@\s"']+@/gi, "$1[REDACTED]@"],
+  [/\b(authorization\s*[:=]\s*)(basic|bearer|token)\s+\S+/gi, "$1$2 [REDACTED]"],
+  [/\b(cookie|set-cookie)\s*:\s*[^\r\n]+/gi, "$1: [REDACTED]"],
+  [/\bAIza[0-9A-Za-z_-]{35}\b/g, "[REDACTED:google-api-key]"],
+  [/\bnpm_[A-Za-z0-9]{36,}\b/g, "[REDACTED:npm-token]"],
+  // Sensitive assignments embedded in a string value (command lines, env
+  // dumps, config snippets): API_KEY=..., "password: ...", --password ...
+  [/\b(api[_-]?key|access[_-]?token|auth[_-]?token|client[_-]?secret|secret|password|passwd|pwd)(\s*[:=]\s*)("[^"]*"|'[^']*'|[^\s"',;&]+)/gi,
+   "$1$2[REDACTED]"],
+  [/(--(?:api[_-]?key|access[_-]?token|auth[_-]?token|secret|password|passwd|pwd)(?:=|\s+))("[^"]*"|'[^']*'|[^\s"',;&]+)/gi,
+   "$1[REDACTED]"],
 ];
 export function redactStringValue(s: string): string {
   let out = s;
@@ -163,7 +225,8 @@ export function redactArgs(args: Record<string, unknown> = {}, extraKeys: string
         if (!Object.prototype.hasOwnProperty.call(v, k)) continue;
         if (kept.length >= budget) { truncated = true; break; }
         const val = (v as Record<string, unknown>)[k];
-        kept.push([k, isSensitiveKey(k, extraKeys) ? "[REDACTED]" : walk(val, depth + 1)]);
+        // Keys can themselves be secrets ({"sk-...": 1}); redact their shape too.
+        kept.push([redactStringValue(k), isSensitiveKey(k, extraKeys) ? "[REDACTED]" : walk(val, depth + 1)]);
       }
       if (truncated) kept.push(["[TRUNCATED]", "more entries omitted"]);
       return Object.fromEntries(kept);
@@ -181,9 +244,19 @@ interface ScanResult { strings: string[]; truncated: boolean; }
  * is reported so the caller can fail closed instead of silently scanning
  * only a prefix (padding evasion).
  */
+const MAX_SCAN_STRING = 262_144;
 function scanStrings(v: unknown, out: string[] = [], depth = 0): ScanResult {
+  if (typeof v === "string") {
+    out.push(v);
+    // One huge string bounds regex time just like many small ones do.
+    return { strings: out, truncated: v.length > MAX_SCAN_STRING };
+  }
+  // Empty containers hold nothing to scan, however deep they nest.
+  if (Array.isArray(v) && v.length === 0) return { strings: out, truncated: false };
+  if (v && typeof v === "object" && !Array.isArray(v) &&
+      Object.keys(v as Record<string, unknown>).length === 0)
+    return { strings: out, truncated: false };
   if (depth > 32 || out.length > 10_000) return { strings: out, truncated: true };
-  if (typeof v === "string") { out.push(v); return { strings: out, truncated: false }; }
   let truncated = false;
   if (Array.isArray(v)) {
     for (const x of v) {
@@ -237,8 +310,19 @@ export function evaluateCall(policy: Policy, call: ToolCall): Verdict {
       return { decision: "deny", reasons, redactedArgs };
     }
     for (const src of policy.denyArgPatterns ?? []) {
+      // Library callers may bypass validatePolicy: an invalid or
+      // catastrophic pattern must deny (fail closed), never throw into
+      // the proxy (client hangs) or hang on backtracking.
+      let re: RegExp;
+      try {
+        if (hasCatastrophicShape(src)) throw new Error("nested-quantifier shape");
+        re = compilePattern(src);
+      } catch (e) {
+        reasons.push(`denyArgPattern /${src}/i is unusable (${(e as Error).message}); failing closed`);
+        return { decision: "deny", reasons, redactedArgs };
+      }
       // Never echo the matched argument: it may itself be the secret.
-      if (scan.strings.some((s) => compilePattern(src).test(s))) {
+      if (scan.strings.some((s) => re.test(s))) {
         reasons.push(`argument matches denied pattern /${src}/i`);
         return { decision: "deny", reasons, redactedArgs };
       }
@@ -263,13 +347,29 @@ export interface AuditEntry {
   override?: string;
 }
 
+/**
+ * Open the audit file for appending and tighten it to owner-only (0600).
+ * The `mode` option alone only applies to newly created files: a
+ * pre-existing 0644 audit log would stay world-readable forever.
+ * fchmod is best-effort (no POSIX modes on Windows).
+ */
+export function ensureAuditFile(path: string): void {
+  const fd = openSync(path, "a", 0o600);
+  try { try { fchmodSync(fd, 0o600); } catch { /* Windows / exotic FS */ } }
+  finally { closeSync(fd); }
+}
+
 export function auditLog(
   path: string, call: ToolCall, verdict: Verdict,
   extra: Pick<AuditEntry, "dryRun" | "override"> = {},
 ): AuditEntry {
   const entry: AuditEntry = { ts: new Date().toISOString(), tool: call.tool,
     decision: verdict.decision, reasons: verdict.reasons, args: verdict.redactedArgs, ...extra };
-  appendFileSync(path, JSON.stringify(entry) + "\n", { mode: 0o600 });
+  const fd = openSync(path, "a", 0o600);
+  try {
+    try { fchmodSync(fd, 0o600); } catch { /* Windows / exotic FS */ }
+    writeSync(fd, JSON.stringify(entry) + "\n");
+  } finally { closeSync(fd); }
   return entry;
 }
 

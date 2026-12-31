@@ -1,7 +1,6 @@
 import { spawn, type ChildProcess } from "node:child_process";
-import { appendFileSync } from "node:fs";
 import type { Readable, Writable } from "node:stream";
-import { auditLog, evaluateCall, type Policy, type ToolCall, type Verdict } from "./index.js";
+import { auditLog, ensureAuditFile, evaluateCall, type Policy, type ToolCall, type Verdict } from "./index.js";
 import { createTtyConfirmer, type Confirmer } from "./confirm.js";
 
 export type ConfirmMode = "deny" | "allow" | "prompt";
@@ -70,7 +69,7 @@ export function runProxy(opts: ProxyOptions): Promise<number> {
   if (opts.dryRun) log("WARNING: --dry-run is on; policy is NOT enforced, would-deny calls are only logged");
   if (confirmMode === "allow") log("WARNING: --confirm-mode allow; confirmTools will run without human confirmation");
   if (opts.auditPath) {
-    try { appendFileSync(opts.auditPath, "", { mode: 0o600 }); }
+    try { ensureAuditFile(opts.auditPath); }
     catch (e) { log(`cannot open audit log "${opts.auditPath}": ${(e as Error).message}`); return Promise.resolve(2); }
   }
 
@@ -97,7 +96,65 @@ export function runProxy(opts: ProxyOptions): Promise<number> {
       log(`failed to start server command "${opts.command}": ${e.message}`);
       finish(127);
     });
-    child.stdout!.on("data", (chunk: Buffer) => { output.write(chunk); });
+    // Server -> client: forward bytes exactly, but line-aware so that
+    // server-initiated requests (sampling/createMessage,
+    // elicitation/create, roots/list) are at least visible in the log.
+    // They are NOT gated here: the client governs them via the
+    // capabilities it declared at initialize. Lines past the scan cap
+    // stream through unexamined rather than buffering unboundedly.
+    const MAX_SERVER_SCAN = 1024 * 1024;
+    let serverBuf: Buffer = Buffer.alloc(0);
+    let serverOverflow = false;
+    const writeToClientRaw = (chunk: Buffer): void => {
+      if (!output.write(chunk)) {
+        child.stdout!.pause();
+        output.once("drain", () => child.stdout!.resume());
+      }
+    };
+    const inspectServerLine = (line: Buffer): void => {
+      if (line.length > MAX_SERVER_SCAN) return;
+      try {
+        const msg = JSON.parse(line.toString("utf8")) as JsonRpcMessage;
+        if (typeof msg.method === "string" && hasId(msg))
+          log(`server-initiated request "${msg.method}" forwarded (not policy-gated; ` +
+            `governed by the capabilities the client declared)`);
+      } catch { /* not JSON: forwarded as-is, server's problem */ }
+    };
+    child.stdout!.on("data", (chunk: Buffer) => {
+      if (serverOverflow) {
+        const nl = chunk.indexOf(0x0a);
+        if (nl === -1) { writeToClientRaw(chunk); return; }
+        writeToClientRaw(chunk.subarray(0, nl + 1));
+        serverOverflow = false;
+        chunk = chunk.subarray(nl + 1);
+        if (chunk.length === 0) return;
+      }
+      serverBuf = serverBuf.length ? Buffer.concat([serverBuf, chunk]) : chunk;
+      let nl: number;
+      while ((nl = serverBuf.indexOf(0x0a)) !== -1) {
+        const line = serverBuf.subarray(0, nl + 1);
+        serverBuf = serverBuf.subarray(nl + 1);
+        inspectServerLine(line);
+        writeToClientRaw(line);
+      }
+      if (serverBuf.length > MAX_SERVER_SCAN) {
+        writeToClientRaw(serverBuf);
+        serverBuf = Buffer.alloc(0);
+        serverOverflow = true;
+      }
+    });
+    child.stdout!.on("end", () => {
+      if (serverBuf.length) { writeToClientRaw(serverBuf); serverBuf = Buffer.alloc(0); }
+    });
+    const onOutputError = (e: Error): void => {
+      // Client went away (EPIPE): stop the server instead of crashing
+      // on an unhandled stream error or buffering into the void.
+      log(`client output error (${e.message}); stopping server`);
+      child.kill("SIGTERM");
+      finish(1);
+    };
+    output.on("error", onOutputError);
+    child.on("exit", () => { output.off("error", onOutputError); });
     child.stdin!.on("error", () => { /* EPIPE if server died; exit handler reports it */ });
     child.on("exit", (code, signal) => {
       input.destroy();
@@ -112,8 +169,18 @@ export function runProxy(opts: ProxyOptions): Promise<number> {
       process.off("SIGTERM", onSignal);
     });
 
-    const sendToClient = (msg: unknown) => output.write(JSON.stringify(msg) + "\n");
-    const forward = (msg: JsonRpcMessage) => { child.stdin!.write(JSON.stringify(msg) + "\n"); };
+    const sendToClient = (msg: unknown) => {
+      if (!output.write(JSON.stringify(msg) + "\n")) {
+        input.pause();
+        output.once("drain", () => input.resume());
+      }
+    };
+    const forward = (msg: JsonRpcMessage) => {
+      if (!child.stdin!.write(JSON.stringify(msg) + "\n")) {
+        input.pause();
+        child.stdin!.once("drain", () => input.resume());
+      }
+    };
     const rpcError = (msg: JsonRpcMessage, code: number, message: string, data?: unknown) => {
       if (hasId(msg)) sendToClient({ jsonrpc: "2.0", id: msg.id, error: { code, message, ...(data ? { data } : {}) } });
     };
@@ -237,9 +304,18 @@ export function runProxy(opts: ProxyOptions): Promise<number> {
     // the wrong call and ordering is preserved. Server->client traffic
     // still flows while a prompt is outstanding.
     let queue: Promise<void> = Promise.resolve();
+    let pending = 0;
     const enqueue = (line: string) => {
+      pending++;
+      // Bound the backlog while a confirmation prompt (up to 600s) or a
+      // slow server stalls processing: pause the client instead of
+      // buffering unbounded lines in memory.
+      if (pending > 1000) input.pause();
       queue = queue.then(() => handleLine(line)).catch((e) => {
         log(`internal error handling client message: ${(e as Error).message} (message dropped, fail closed)`);
+      }).finally(() => {
+        pending--;
+        if (pending < 100) input.resume();
       });
     };
 
