@@ -39,6 +39,22 @@ export interface Policy {
    * mode drift is only audited, never enforced.
    */
   onToolDrift?: "deny" | "warn";
+  /**
+   * Client->server JSON-RPC method allowlist (proxy only). When set,
+   * only these methods are forwarded — everything else (`resources/read`,
+   * `prompts/get`, `sampling/...`, unknown methods, …) is refused with
+   * `-32001` and audited, closing the "tools are gated but resources
+   * leak the same files" hole. Supports a single trailing `*` glob
+   * (e.g. `"resources/*"`, `"notifications/*"`). There is no implicit
+   * baseline: a working session normally needs at least `initialize`,
+   * `notifications/initialized`, `ping`, `tools/list` and `tools/call`
+   * listed explicitly. `tools/call` still goes through the tool policy
+   * above; omitting it denies every call. Client responses to
+   * server-initiated requests (no `method`) are always forwarded.
+   * When unset, legacy behaviour: every non-`tools/call` method is
+   * forwarded ungated.
+   */
+  allowMethods?: string[];
 }
 
 export interface ArgConstraint {
@@ -78,8 +94,8 @@ export class PolicyError extends Error {
   }
 }
 
-const POLICY_KEYS = ["allowTools", "denyTools", "confirmTools", "redactKeys", "denyArgPatterns", "argConstraints", "pinnedTools", "pinnedToolsListHash", "onToolDrift"] as const;
-const GLOB_KEYS = new Set(["allowTools", "denyTools", "confirmTools"]);
+const POLICY_KEYS = ["allowTools", "denyTools", "confirmTools", "redactKeys", "denyArgPatterns", "argConstraints", "pinnedTools", "pinnedToolsListHash", "onToolDrift", "allowMethods"] as const;
+const GLOB_KEYS = new Set(["allowTools", "denyTools", "confirmTools", "allowMethods"]);
 
 /**
  * Validate untrusted policy JSON. Throws PolicyError listing every problem
@@ -253,6 +269,15 @@ function matches(pattern: string, tool: string): boolean {
 }
 const anyMatch = (patterns: string[] | undefined, tool: string): boolean =>
   (patterns ?? []).some((p) => matches(p, tool));
+
+/**
+ * May the proxy forward this client->server method? True when the policy
+ * sets no `allowMethods` (legacy: only `tools/call` is gated). Matching
+ * is case-sensitive, exact apart from a single trailing `*` glob.
+ */
+export function isMethodAllowed(policy: Policy, method: string): boolean {
+  return policy.allowMethods === undefined || anyMatch(policy.allowMethods, method);
+}
 
 /**
  * Built-in sensitive key names, matched per word token (camelCase and

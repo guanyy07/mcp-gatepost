@@ -5,6 +5,18 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [1.1.0] - Unreleased (npm publish pending Trusted Publishing setup; npm latest is 1.0.0)
 
+- Method allowlist beyond `tools/call`: policy field `allowMethods`
+  (exact names / single trailing `*` glob, e.g. `"resources/*"`). When
+  set, only listed client->server methods are forwarded; anything else
+  (`resources/read`, `prompts/get`, unknown methods) is refused with
+  `-32001`, audited as `override:"method-not-allowed"`, and never
+  reaches the server; unlisted notifications are dropped and malformed
+  (non-string) methods fail closed. No implicit baseline — list
+  `initialize`, `notifications/initialized`, `ping`, `tools/list`,
+  `tools/call` explicitly. Shadow mode forwards and audits the
+  would-deny. Unset keeps legacy forwarding. Library:
+  `isMethodAllowed(policy, method)`.
+
 - Environment allowlist for the server child: `--env-allow NAME[,NAME...]`
   (repeatable) and `--env-minimal` stop the MCP server inheriting the
   parent's full environment (every API key/token in it); the child gets

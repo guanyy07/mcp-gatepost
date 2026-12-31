@@ -2,7 +2,7 @@ import { spawn, type ChildProcess } from "node:child_process";
 import type { Readable, Writable } from "node:stream";
 import {
   auditLog, describeDrift, diffToolFingerprints, ensureAuditFile, evaluateCall,
-  fingerprintTools, hasDrift,
+  fingerprintTools, hasDrift, isMethodAllowed,
   type McpToolDef, type Policy, type ToolCall, type ToolsFingerprint, type Verdict,
 } from "./index.js";
 import { createTtyConfirmer, type Confirmer } from "./confirm.js";
@@ -90,7 +90,9 @@ const isPlainObject = (v: unknown): v is Record<string, unknown> =>
 
 /**
  * Run a stdio MCP proxy: client <-> gatepost <-> server command.
- * Only client->server `tools/call` requests are gated; everything else
+ * Client->server `tools/call` requests are gated by the tool policy;
+ * when the policy sets `allowMethods`, every other client->server
+ * method must be on that allowlist too. Otherwise everything else
  * (initialize, tools/list, ping, notifications, server responses) is
  * forwarded. Messages are re-serialized canonically rather than forwarded
  * byte-for-byte, so duplicate JSON keys cannot make the proxy and the
@@ -357,6 +359,31 @@ export function runProxy(opts: ProxyOptions): Promise<number> {
     };
 
     const handleMessage = async (msg: JsonRpcMessage): Promise<void> => {
+      // Method allowlist (opt-in via policy.allowMethods): gate every
+      // client->server method, not just tools/call, so e.g.
+      // resources/read cannot exfiltrate what the tool policy protects.
+      // Messages without a method are client responses to
+      // server-initiated requests and always pass. A non-string method
+      // is malformed; with an allowlist set it fails closed instead of
+      // being forwarded for a lenient server to interpret.
+      if (opts.policy.allowMethods !== undefined && msg.method !== undefined &&
+          (typeof msg.method !== "string" || !isMethodAllowed(opts.policy, msg.method))) {
+        const method = typeof msg.method === "string" ? msg.method : "(invalid)";
+        const reasons = [`method "${method}" is not on the allowMethods allowlist (least privilege)`];
+        const verdict: Verdict = { decision: "deny", reasons, redactedArgs: {} };
+        const audited = audit({ tool: `(method:${method})`, args: {} }, verdict, "method-not-allowed");
+        if (shadow) {
+          log(`shadow: would deny method "${method}" (not on allowMethods)`);
+          if (msg.method === "tools/list" && hasId(msg)) pendingToolsList.add(JSON.stringify(msg.id));
+          forward(msg);
+          return;
+        }
+        log(`denied method "${method}" (not on allowMethods)`);
+        rpcError(msg, ERR_POLICY_DENIED,
+          `mcp-gatepost: ${reasons[0]}. Add it to allowMethods in the policy if this client needs it.`,
+          { decision: "deny", reasons, ...(audited ? {} : { auditFailed: true }) });
+        return; // notifications have no id: dropped, never forwarded
+      }
       if (msg.method === "tools/list" && hasId(msg)) pendingToolsList.add(JSON.stringify(msg.id));
       if (msg.method !== "tools/call") { forward(msg); return; }
       if (driftBlocked && !shadow) {

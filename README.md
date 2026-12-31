@@ -267,6 +267,19 @@ mcp-gatepost audit-trace <audit.jsonl | -> [--out trace.jsonl]
   `--env-allow GITHUB_TOKEN` gives a GitHub server its token and nothing
   else. Malformed names fail closed (exit 2, server never starts).
   Library: `envAllow: string[]` / `buildChildEnv(allow, source?)`.
+- **`allowMethods`** (policy field) extends gating beyond `tools/call`:
+  when set, only the listed client→server JSON-RPC methods are forwarded
+  (exact names, or a single trailing `*` glob like `"resources/*"`), so
+  `resources/read` / `prompts/get` cannot leak what the tool policy
+  protects. Anything else is refused with `-32001`, audited as
+  `override: "method-not-allowed"`, and never reaches the server;
+  unlisted notifications are dropped. There is no implicit baseline —
+  list what a session needs, typically `initialize`,
+  `notifications/initialized`, `ping`, `tools/list`, `tools/call`
+  (`tools/call` still goes through the tool policy; omitting it denies
+  every call). Client responses to server-initiated requests always
+  pass. Unset (default) keeps legacy behaviour: non-`tools/call`
+  methods are forwarded ungated. Library: `isMethodAllowed(policy, m)`.
 - **`--shadow`** (alias `--dry-run`) is the audit-only rollout mode:
   everything is forwarded — including would-deny calls and drifted
   `tools/list` responses — and the audit log records what enforcement
@@ -407,7 +420,7 @@ signal/EOF forwarding so servers don't orphan.
 
 ## Roadmap
 
-- [ ] Method allowlist beyond `tools/call` (`resources/read`, …)
+- [x] Method allowlist beyond `tools/call` (`allowMethods` in the policy)
 - [ ] Per-server policies when proxying several servers
 - [ ] Response/output inspection and redaction
 - [x] Environment allowlist for the server child (`--env-allow`/`--env-minimal`)
