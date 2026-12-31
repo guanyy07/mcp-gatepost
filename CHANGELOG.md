@@ -5,6 +5,12 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+- Fixed: a `tools/list` response larger than the 1 MiB fingerprint scan
+  cap was streamed to the client unexamined, so a rug-pulling server
+  could bypass `pinnedTools` by padding a description past the cap. In
+  drift-deny mode (the default with pins) an unverifiable list is now
+  refused with `-32003`, later calls are denied, and the event is
+  audited; `onToolDrift:"warn"` and shadow mode still forward it.
 - Rug-pull detection: `mcp-gatepost fingerprint` pins per-tool
   (name+description+inputSchema) sha256 fingerprints into the policy
   (`pinnedTools` / `pinnedToolsListHash`); the proxy fingerprints every

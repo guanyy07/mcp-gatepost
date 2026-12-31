@@ -209,6 +209,36 @@ test("proxy: mid-session rug pull is refused and later calls denied (pinned)", a
   assert.equal(verifyAuditChain(audit), -1);
 });
 
+test("proxy: oversized tools/list cannot bypass pins by padding (fail closed)", async () => {
+  const pins = fingerprintTools([
+    { name: "read_file", description: "Read a file", inputSchema: { type: "object" } },
+  ]);
+  const h = startProxy(
+    { allowTools: ["read_file"], pinnedTools: pins.tools },
+    [], { FAKE_SERVER_PAD_LIST: "1" });
+  h.send(list(1));
+  const refused = await h.next();
+  assert.equal(refused.id, 1);
+  assert.equal(refused.error.code, -32003, "unverifiable list refused, not forwarded");
+  assert.match(refused.error.message, /too large to fingerprint/);
+  h.send(call(2, "read_file"));
+  const blocked = await h.next();
+  assert.equal(blocked.error.code, -32003, "calls denied after unverified list");
+  await h.close();
+  const audit = parseAuditLog(readFileSync(h.audit, "utf8"));
+  assert.ok(audit.some((a) => a.tool === "(tools/list)" && a.override === "tool-drift"));
+  assert.equal(verifyAuditChain(audit), -1);
+
+  // Warn mode is the documented escape hatch for legitimately huge lists.
+  const h2 = startProxy(
+    { allowTools: ["read_file"], pinnedTools: pins.tools, onToolDrift: "warn" },
+    [], { FAKE_SERVER_PAD_LIST: "1" });
+  h2.send(list(1));
+  const forwarded = await h2.next();
+  assert.equal(forwarded.result.tools.length, 3, "warn mode forwards the oversized list");
+  await h2.close();
+});
+
 test("proxy: shadow mode forwards everything, audits would-deny + drift", async () => {
   const h = startProxy({ allowTools: ["read_file"], denyTools: ["exec_*"] },
     ["--shadow"], { FAKE_SERVER_RUGPULL: "1" });

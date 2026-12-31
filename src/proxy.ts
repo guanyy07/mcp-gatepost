@@ -114,10 +114,16 @@ export function runProxy(opts: ProxyOptions): Promise<number> {
     // elicitation/create, roots/list) are at least visible in the log.
     // They are NOT gated here: the client governs them via the
     // capabilities it declared at initialize. Lines past the scan cap
-    // stream through unexamined rather than buffering unboundedly.
+    // stream through unexamined rather than buffering unboundedly —
+    // except a pending tools/list in drift-deny mode, which is refused
+    // unverified rather than forwarded (padding must not bypass pins).
     const MAX_SERVER_SCAN = 1024 * 1024;
     let serverBuf: Buffer = Buffer.alloc(0);
     let serverOverflow = false;
+    // Oversized line being discarded (deny-mode drift refusal, below):
+    // bytes are dropped until its newline, then the refusal is emitted.
+    let serverDropOverflow = false;
+    let pendingRefusal: Buffer | null = null;
     const writeToClientRaw = (chunk: Buffer): void => {
       if (!output.write(chunk)) {
         child.stdout!.pause();
@@ -137,16 +143,45 @@ export function runProxy(opts: ProxyOptions): Promise<number> {
     let baseline: ToolsFingerprint | null = null;
     let driftBlocked: string | null = null;
     const pendingToolsList = new Set<string>();
-    const auditDrift = (detail: string, fp: ToolsFingerprint): void => {
-      log(`tool drift detected (${detail}); tools/list hash ${fp.hash.slice(0, 12)}…`);
+    const auditDrift = (detail: string, fp?: ToolsFingerprint): void => {
+      log(fp
+        ? `tool drift detected (${detail}); tools/list hash ${fp.hash.slice(0, 12)}…`
+        : `tool drift detected (${detail})`);
       if (!opts.auditPath) return;
+      const args = fp ? { hash: fp.hash, tools: Object.keys(fp.tools).sort() } : { unverified: true };
       try {
-        auditLog(opts.auditPath, { tool: "(tools/list)", args: { hash: fp.hash, tools: Object.keys(fp.tools).sort() } },
-          { decision: "deny", reasons: [`tools/list drift: ${detail}`],
-            redactedArgs: { hash: fp.hash, tools: Object.keys(fp.tools).sort() } },
+        auditLog(opts.auditPath, { tool: "(tools/list)", args },
+          { decision: "deny", reasons: [`tools/list drift: ${detail}`], redactedArgs: args },
           { ...(shadow ? { dryRun: true, shadow: true } : {}), override: "tool-drift" });
       } catch (e) { log(`cannot write audit log "${opts.auditPath}": ${(e as Error).message}`); }
     };
+    /**
+     * A tools/list response past the scan cap cannot be fingerprinted.
+     * Forwarding it anyway would let a rug-pulling server bypass the pins
+     * by padding a description past 1 MiB, so in deny mode the unverified
+     * list is refused and later calls denied (fail closed, like every
+     * other unscannable input). Warn/shadow mode keeps forwarding.
+     * The response id is only recoverable when exactly one tools/list is
+     * outstanding; otherwise the error carries id null and the call block
+     * is what protects the agent.
+     */
+    const refuseOversizedList = (): Buffer => {
+      const detail = `tools/list response too large to fingerprint (>${MAX_SERVER_SCAN} bytes); refusing unverified tools`;
+      driftBlocked = detail;
+      auditDrift(detail);
+      let id: unknown = null;
+      if (pendingToolsList.size === 1) {
+        try { id = JSON.parse([...pendingToolsList][0]); } catch { /* keep null */ }
+      }
+      return Buffer.from(JSON.stringify({ jsonrpc: "2.0", id, error: {
+        code: ERR_TOOL_DRIFT,
+        message: `mcp-gatepost: ${detail}. If this server legitimately returns ` +
+          `a list this large, set onToolDrift:"warn" (drift then only logs/audits).`,
+        data: { decision: "deny", reasons: [`tools/list drift: ${detail}`] },
+      } }) + "\n", "utf8");
+    };
+    const mustRefuseOversized = (): boolean =>
+      pendingToolsList.size > 0 && driftMode === "deny" && !shadow;
     /** Returns a replacement line when the response must be refused, else null. */
     const checkToolsList = (msg: JsonRpcMessage): string | null => {
       const result = (msg as { result?: { tools?: unknown } }).result;
@@ -173,8 +208,9 @@ export function runProxy(opts: ProxyOptions): Promise<number> {
     };
     const inspectServerLine = (line: Buffer): Buffer | null => {
       if (line.length > MAX_SERVER_SCAN) {
+        if (mustRefuseOversized()) return refuseOversizedList();
         if (pendingToolsList.size > 0)
-          log("server message too large to fingerprint; if it was a tools/list response, drift detection was skipped for it");
+          log("server message too large to fingerprint; if it was a tools/list response, drift detection was skipped for it (warn/shadow mode)");
         return null;
       }
       try {
@@ -191,6 +227,14 @@ export function runProxy(opts: ProxyOptions): Promise<number> {
       return null;
     };
     child.stdout!.on("data", (chunk: Buffer) => {
+      if (serverDropOverflow) {
+        const nl = chunk.indexOf(0x0a);
+        if (nl === -1) return; // still inside the discarded line
+        serverDropOverflow = false;
+        if (pendingRefusal) { writeToClientRaw(pendingRefusal); pendingRefusal = null; }
+        chunk = chunk.subarray(nl + 1);
+        if (chunk.length === 0) return;
+      }
       if (serverOverflow) {
         const nl = chunk.indexOf(0x0a);
         if (nl === -1) { writeToClientRaw(chunk); return; }
@@ -207,13 +251,24 @@ export function runProxy(opts: ProxyOptions): Promise<number> {
         writeToClientRaw(inspectServerLine(line) ?? line);
       }
       if (serverBuf.length > MAX_SERVER_SCAN) {
-        writeToClientRaw(serverBuf);
-        serverBuf = Buffer.alloc(0);
-        serverOverflow = true;
+        if (mustRefuseOversized()) {
+          // Chunked arrival of an unverifiable tools/list: drop the rest
+          // of the line instead of streaming it to the agent (see
+          // refuseOversizedList). Refusal is emitted at the newline so
+          // message order is preserved.
+          serverBuf = Buffer.alloc(0);
+          serverDropOverflow = true;
+          pendingRefusal = refuseOversizedList();
+        } else {
+          writeToClientRaw(serverBuf);
+          serverBuf = Buffer.alloc(0);
+          serverOverflow = true;
+        }
       }
     });
     child.stdout!.on("end", () => {
-      if (serverBuf.length) { writeToClientRaw(serverBuf); serverBuf = Buffer.alloc(0); }
+      if (pendingRefusal) { writeToClientRaw(pendingRefusal); pendingRefusal = null; }
+      else if (serverBuf.length) { writeToClientRaw(serverBuf); serverBuf = Buffer.alloc(0); }
     });
     const onOutputError = (e: Error): void => {
       // Client went away (EPIPE): stop the server instead of crashing

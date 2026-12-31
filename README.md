@@ -192,8 +192,10 @@ pin). The proxy fingerprints **every** `tools/list` response: added,
 removed, or changed tools are drift. With pins set, drift defaults to
 **deny** — the drifted list is replaced with a JSON-RPC error (`-32003`)
 so the agent never adopts it, later `tools/call`s are denied, and the
-event is audited (`override: "tool-drift"`). `onToolDrift: "warn"` only
-logs/audits. Even without pins, a list that changes *mid-session* vs the
+event is audited (`override: "tool-drift"`). A `tools/list` response too
+large to fingerprint (>1 MiB) is likewise refused in deny mode —
+padding a description must not bypass the pins; `onToolDrift: "warn"`
+only logs/audits (and is the escape hatch for legitimately huge lists). Even without pins, a list that changes *mid-session* vs the
 first one seen is detected and audited. When a server legitimately
 updates, re-run `fingerprint` and re-pin deliberately — that review step
 is the point.
