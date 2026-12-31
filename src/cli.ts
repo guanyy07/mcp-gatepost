@@ -7,7 +7,7 @@ import {
 } from "./index.js";
 import { runProxy } from "./proxy.js";
 
-const VERSION = "1.0.0";
+const VERSION = "1.1.0";
 const HELP = `mcp-gatepost ${VERSION} — local least-privilege policy + audit proxy for MCP tool calls
 
 Usage:

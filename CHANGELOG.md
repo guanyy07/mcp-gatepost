@@ -3,7 +3,7 @@
 All notable changes to this project will be documented here.
 Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
-## [Unreleased]
+## [1.1.0] - Unreleased (npm publish pending Trusted Publishing setup; npm latest is 1.0.0)
 
 - Fixed: a `tools/list` response larger than the 1 MiB fingerprint scan
   cap was streamed to the client unexamined, so a rug-pulling server
