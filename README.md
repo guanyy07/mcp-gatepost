@@ -14,8 +14,8 @@ Zero runtime dependencies. Node ≥ 20. TypeScript types included.
 ## Quick start
 
 ```bash
-npm install -g mcp-gatepost        # or: npx mcp-gatepost ...
-mcp-gatepost init                  # writes mcp-gatepost.policy.json
+# Not on npm yet — run straight from GitHub (Node >= 20):
+npx github:guanyy07/mcp-gatepost init                  # writes mcp-gatepost.policy.json
 ```
 
 Then point your MCP client at gatepost instead of the server directly.
@@ -26,8 +26,9 @@ Claude Desktop, Cursor, etc. all accept a `command` + `args` pair):
 {
   "mcpServers": {
     "my-server": {
-      "command": "mcp-gatepost",
+      "command": "npx",
       "args": [
+        "-y", "github:guanyy07/mcp-gatepost",
         "proxy",
         "--policy", "/absolute/path/to/mcp-gatepost.policy.json",
         "--audit", "/absolute/path/to/audit.jsonl",
