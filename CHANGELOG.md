@@ -5,6 +5,29 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+- Rug-pull detection: `mcp-gatepost fingerprint` pins per-tool
+  (name+description+inputSchema) sha256 fingerprints into the policy
+  (`pinnedTools` / `pinnedToolsListHash`); the proxy fingerprints every
+  `tools/list` response and, on drift (added/removed/changed tool),
+  refuses the list with JSON-RPC `-32003`, denies later calls, and audits
+  `override:"tool-drift"` (`onToolDrift:"warn"` downgrades to log+audit).
+  Unpinned servers still get mid-session change detection.
+- Parameter-level constraints (`argConstraints`): per-tool argument
+  allowlists — `allowPaths` (lexically normalized prefixes, traversal
+  denied), `allowDomains` (exact/`*.` hostnames, URL userinfo rejected),
+  `allowPatterns` (regex allowlist, ReDoS shapes rejected) — with dotted
+  paths, `*` fan-out, and `required`. Checked after `denyArgPatterns`,
+  before confirm. See `examples/policy.constrained.json`.
+- Shadow mode: `--shadow` (alias `--dry-run`) is the named audit-only
+  rollout mode; entries carry `shadow:true` and drift is audited, never
+  enforced, while shadowing.
+- Audit log is hash-chained (`v:1`, `prevHash`/`entryHash`) with
+  `mcp-gatepost audit-verify` + `verifyAuditChain` API; `parseAuditLog`
+  preserves the chain fields.
+- README: positioning narrowed to a local lightweight checkpoint with an
+  explicit non-goals list (no OAuth/RBAC/gateway) and an expanded threat
+  model.
+
 - Starter/example policies: `.env.sample`/`.template`/`.dist` templates
   are spared like `.env.example` (false-positive fix), while suffix
   backups (`.env.example.bak`, `id_rsa.pub.bak`) are now denied — the

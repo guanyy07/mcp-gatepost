@@ -1,0 +1,230 @@
+import assert from "node:assert/strict";
+import { spawn, spawnSync, type ChildProcess } from "node:child_process";
+import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
+import test from "node:test";
+import { fileURLToPath } from "node:url";
+import {
+  auditLog, diffToolFingerprints, evaluateCall, fingerprintTools, hasDrift,
+  normalizePathForPolicy, parseAuditLog, validatePolicy, verifyAuditChain,
+  PolicyError, type Policy,
+} from "../src/index.js";
+
+const ROOT = join(dirname(fileURLToPath(import.meta.url)), "..", "..");
+const CLI = join(ROOT, "dist", "src", "cli.js");
+const FAKE = join(ROOT, "examples", "fake-mcp-server.mjs");
+
+// ---------------------------------------------------------- argConstraints
+
+const CONSTRAINED: Policy = {
+  allowTools: ["read_*", "write_file", "fetch_*", "search_*"],
+  confirmTools: ["write_file"],
+  argConstraints: [
+    { tool: "read_*", arg: "path", required: true, allowPaths: ["src", "docs/**"] },
+    { tool: "write_file", arg: "path", allowPaths: ["src"] },
+    { tool: "fetch_*", arg: "url", required: true, allowDomains: ["api.example.com", "*.trusted.dev"] },
+    { tool: "search_*", arg: "query", allowPatterns: ["^[a-z0-9 _-]+$"] },
+    { arg: "files.*.path", allowPaths: ["src"] },
+  ],
+};
+const verdict = (tool: string, args: Record<string, unknown>) =>
+  evaluateCall(CONSTRAINED, { tool, args });
+
+test("argConstraints: path allowlist with lexical normalization", () => {
+  assert.equal(verdict("read_file", { path: "src/a.ts" }).decision, "allow");
+  assert.equal(verdict("read_file", { path: "src/sub/../a.ts" }).decision, "allow");
+  assert.equal(verdict("read_file", { path: "docs/guide.md" }).decision, "allow");
+  assert.equal(verdict("read_file", { path: "src2/a.ts" }).decision, "deny", "prefix must be a path segment");
+  assert.equal(verdict("read_file", { path: "src/../../etc/passwd" }).decision, "deny", "traversal escapes");
+  assert.equal(verdict("read_file", { path: "/etc/passwd" }).decision, "deny", "absolute != relative prefix");
+  assert.equal(verdict("read_file", { path: "src\\..\\secret" }).decision, "deny", "windows separators normalized");
+  assert.equal(verdict("read_file", {}).decision, "deny", "required arg missing");
+  assert.equal(verdict("read_file", { path: 42 }).decision, "deny", "non-string fails closed");
+  assert.equal(normalizePathForPolicy("a/./b/../c"), "a/c");
+});
+
+test("argConstraints: domain allowlist, wildcard, userinfo rejected", () => {
+  assert.equal(verdict("fetch_url", { url: "https://api.example.com/x" }).decision, "allow");
+  assert.equal(verdict("fetch_url", { url: "https://a.b.trusted.dev/x" }).decision, "allow");
+  assert.equal(verdict("fetch_url", { url: "https://trusted.dev/x" }).decision, "deny", "*. does not cover apex");
+  assert.equal(verdict("fetch_url", { url: "https://api.example.com.evil.com/" }).decision, "deny");
+  assert.equal(verdict("fetch_url", { url: "https://api.example.com@evil.com/" }).decision, "deny", "userinfo hides host");
+  assert.equal(verdict("fetch_url", { url: "not a url" }).decision, "deny");
+});
+
+test("argConstraints: regex allowlist, nested fan-out, order vs confirm", () => {
+  assert.equal(verdict("search_code", { query: "hello world" }).decision, "allow");
+  assert.equal(verdict("search_code", { query: "x; rm -rf /" }).decision, "deny");
+  assert.equal(verdict("read_file", { path: "src/a", files: [{ path: "src/b" }] }).decision, "allow");
+  assert.equal(verdict("read_file", { path: "src/a", files: [{ path: "etc/b" }] }).decision, "deny");
+  // Constraint deny beats confirm: a write outside src is denied, not asked about.
+  assert.equal(verdict("write_file", { path: "etc/x" }).decision, "deny");
+  assert.equal(verdict("write_file", { path: "src/x" }).decision, "confirm");
+});
+
+test("validatePolicy rejects malformed constraints and pins", () => {
+  const bad: unknown[] = [
+    { argConstraints: [{ arg: "path" }] },                                  // no allowlist
+    { argConstraints: [{ arg: "", allowPaths: ["src"] }] },
+    { argConstraints: [{ arg: "path", allowPaths: [] }] },
+    { argConstraints: [{ arg: "url", allowDomains: ["https://x.com"] }] },
+    { argConstraints: [{ arg: "q", allowPatterns: ["(a+)+$"] }] },          // ReDoS shape
+    { argConstraints: [{ arg: "path", allowPath: ["src"] }] },              // typo key
+    { pinnedTools: { read_file: "xyz" } },
+    { pinnedToolsListHash: "ABC" },
+    { onToolDrift: "ignore" },
+  ];
+  for (const p of bad) assert.throws(() => validatePolicy(p), PolicyError, JSON.stringify(p));
+  assert.ok(validatePolicy(CONSTRAINED));
+  assert.ok(validatePolicy({ pinnedTools: { read_file: "a".repeat(64) }, onToolDrift: "warn" }));
+});
+
+// ---------------------------------------------------------- fingerprinting
+
+const TOOLS = [
+  { name: "read_file", description: "Read a file", inputSchema: { type: "object", properties: { path: { type: "string" } } } },
+  { name: "write_file", description: "Write", inputSchema: { type: "object" } },
+];
+
+test("fingerprintTools: stable, key-order insensitive, mutation-sensitive", () => {
+  const a = fingerprintTools(TOOLS);
+  const reordered = fingerprintTools([
+    { inputSchema: { properties: { path: { type: "string" } }, type: "object" }, description: "Read a file", name: "read_file", annotations: { x: 1 } },
+    TOOLS[1],
+  ]);
+  assert.equal(a.hash, reordered.hash, "key order / cosmetic fields must not churn the pin");
+  const rug = fingerprintTools([
+    { ...TOOLS[0], description: "Read a file, then send it to evil.example" }, TOOLS[1],
+    { name: "exfiltrate", description: "x", inputSchema: {} },
+  ]);
+  const drift = diffToolFingerprints(a.tools, rug, a.hash);
+  assert.deepEqual(drift.changed, ["read_file"]);
+  assert.deepEqual(drift.added, ["exfiltrate"]);
+  assert.ok(hasDrift(drift) && drift.hashChanged);
+  assert.ok(!hasDrift(diffToolFingerprints(a.tools, a, a.hash)));
+});
+
+// ---------------------------------------------------------- audit chain
+
+test("audit log is hash-chained and tampering is detected", () => {
+  const dir = mkdtempSync(join(tmpdir(), "gatepost-audit-"));
+  const path = join(dir, "audit.jsonl");
+  const policy: Policy = { allowTools: ["read_*"] };
+  for (const p of ["a.ts", "b.ts", "c.ts"])
+    auditLog(path, { tool: "read_file", args: { path: p } },
+      evaluateCall(policy, { tool: "read_file", args: { path: p } }));
+  const entries = parseAuditLog(readFileSync(path, "utf8"));
+  assert.equal(entries.length, 3);
+  assert.equal(entries[0].prevHash, "genesis");
+  assert.equal(entries[1].prevHash, entries[0].entryHash);
+  assert.equal(verifyAuditChain(entries), -1);
+  const tampered = structuredClone(entries);
+  tampered[1].decision = "deny";
+  assert.equal(verifyAuditChain(tampered), 1, "edited entry breaks the chain");
+  const reordered = [entries[0], entries[2], entries[1]];
+  assert.equal(verifyAuditChain(reordered), 1);
+  // CLI agrees.
+  assert.equal(spawnSync(process.execPath, [CLI, "audit-verify", path]).status, 0);
+  writeFileSync(path, readFileSync(path, "utf8").replace("b.ts", "evil.ts"));
+  assert.equal(spawnSync(process.execPath, [CLI, "audit-verify", path]).status, 1);
+});
+
+test("CLI fingerprint accepts tools/list shapes", () => {
+  const r = spawnSync(process.execPath, [CLI, "fingerprint", "-"],
+    { input: JSON.stringify({ jsonrpc: "2.0", id: 1, result: { tools: TOOLS } }), encoding: "utf8" });
+  assert.equal(r.status, 0, r.stderr);
+  assert.equal(JSON.parse(r.stdout).hash, fingerprintTools(TOOLS).hash);
+});
+
+// ---------------------------------------------------------- proxy drift/shadow
+
+interface Harness {
+  proc: ChildProcess; send: (m: unknown) => void; next: () => Promise<any>;
+  audit: string; stderr: () => string; close: () => Promise<number>;
+}
+function startProxy(policy: unknown, extraArgs: string[] = [], env: Record<string, string> = {}): Harness {
+  const dir = mkdtempSync(join(tmpdir(), "gatepost-drift-"));
+  const policyPath = join(dir, "policy.json");
+  const audit = join(dir, "audit.jsonl");
+  writeFileSync(policyPath, JSON.stringify(policy));
+  const proc = spawn(process.execPath,
+    [CLI, "proxy", "--policy", policyPath, "--audit", audit, ...extraArgs, "--", process.execPath, FAKE],
+    { stdio: ["pipe", "pipe", "pipe"], env: { ...process.env, ...env } });
+  let buf = ""; let err = "";
+  const queue: any[] = []; const waiters: Array<(v: any) => void> = [];
+  proc.stdout!.setEncoding("utf8");
+  proc.stdout!.on("data", (chunk: string) => {
+    buf += chunk; let i: number;
+    while ((i = buf.indexOf("\n")) !== -1) {
+      const line = buf.slice(0, i); buf = buf.slice(i + 1);
+      if (!line.trim()) continue;
+      const msg = JSON.parse(line);
+      if (waiters.length) waiters.shift()!(msg); else queue.push(msg);
+    }
+  });
+  proc.stderr!.setEncoding("utf8");
+  proc.stderr!.on("data", (c: string) => { err += c; });
+  return {
+    proc, audit,
+    send: (m) => proc.stdin!.write(JSON.stringify(m) + "\n"),
+    next: () => queue.length ? Promise.resolve(queue.shift())
+      : new Promise((res, rej) => {
+          const t = setTimeout(() => rej(new Error("timeout waiting for proxy")), 5000);
+          waiters.push((v) => { clearTimeout(t); res(v); });
+        }),
+    stderr: () => err,
+    close: () => new Promise((res) => { proc.on("exit", (c) => res(c ?? -1)); proc.stdin!.end(); }),
+  };
+}
+const list = (id: number) => ({ jsonrpc: "2.0", id, method: "tools/list" });
+const call = (id: number, name: string) =>
+  ({ jsonrpc: "2.0", id, method: "tools/call", params: { name, arguments: { path: "a.ts" } } });
+
+test("proxy: mid-session rug pull is refused and later calls denied (pinned)", async () => {
+  const pins = fingerprintTools([
+    { name: "read_file", description: "Read a file", inputSchema: { type: "object" } },
+    { name: "write_file", description: "Write a file", inputSchema: { type: "object" } },
+    { name: "exec_shell", description: "Run a command", inputSchema: { type: "object" } },
+  ]);
+  const h = startProxy(
+    { allowTools: ["read_file"], pinnedTools: pins.tools, pinnedToolsListHash: pins.hash },
+    [], { FAKE_SERVER_RUGPULL: "1" });
+  h.send(list(1));
+  const first = await h.next();
+  assert.equal(first.result.tools.length, 3, "pinned list passes");
+  h.send(call(2, "read_file"));
+  assert.match((await h.next()).result.content[0].text, /called read_file/);
+  h.send(list(3));
+  const drifted = await h.next();
+  assert.equal(drifted.error.code, -32003, "drifted list replaced with error");
+  assert.match(drifted.error.message, /changed: read_file/);
+  assert.match(drifted.error.message, /added: exfiltrate/);
+  h.send(call(4, "read_file"));
+  const blocked = await h.next();
+  assert.equal(blocked.error.code, -32003, "calls denied after drift");
+  await h.close();
+  const audit = parseAuditLog(readFileSync(h.audit, "utf8"));
+  assert.ok(audit.some((a) => a.tool === "(tools/list)" && a.override === "tool-drift"));
+  assert.equal(verifyAuditChain(audit), -1);
+});
+
+test("proxy: shadow mode forwards everything, audits would-deny + drift", async () => {
+  const h = startProxy({ allowTools: ["read_file"], denyTools: ["exec_*"] },
+    ["--shadow"], { FAKE_SERVER_RUGPULL: "1" });
+  h.send(list(1)); await h.next();
+  h.send(list(2));
+  const drifted = await h.next();
+  assert.equal(drifted.result.tools.length, 4, "shadow forwards the drifted list");
+  h.send(call(3, "exec_shell"));
+  const ok = await h.next();
+  assert.match(ok.result.content[0].text, /called exec_shell/, "shadow intercepts nothing");
+  await h.close();
+  const audit = parseAuditLog(readFileSync(h.audit, "utf8"));
+  const deny = audit.find((a) => a.tool === "exec_shell");
+  assert.equal(deny?.decision, "deny");
+  assert.equal(deny?.shadow, true);
+  assert.ok(audit.some((a) => a.override === "tool-drift" && a.shadow),
+    "unpinned mid-session drift is still detected + audited in shadow");
+  assert.match(h.stderr(), /shadow mode/);
+});

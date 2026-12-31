@@ -1,13 +1,22 @@
 # mcp-gatepost
 
-**Local least-privilege policy + audit proxy for MCP tool calls.**
+**A small local checkpoint for MCP tool calls — nothing more.**
 
 MCP gives agents tools; most setups hand over every tool with no questions
 asked. A malicious server or a prompt injection can then read secret files,
-exfiltrate data, or run destructive commands. mcp-gatepost is the small
-local checkpoint in between: it sits on stdio between your MCP client and
-server, allowlists tools, denies dangerous ones and secret paths, asks a
-human on the terminal before writes, and keeps a redacted audit log.
+exfiltrate data, or run destructive commands. mcp-gatepost sits on stdio
+between your MCP client and one local server: it allowlists tools, pins
+their fingerprints against rug pulls, constrains arguments (paths,
+domains, patterns), asks a human on the terminal before writes, and keeps
+a redacted, hash-chained audit log. Roll it out in **shadow mode**
+(audit-only) first, then enforce.
+
+**Deliberately narrow scope.** This is a lightweight local seatbelt for a
+single user and a single stdio server. It is **not** an OAuth/RBAC layer,
+not a multi-tenant gateway, not a sandbox, and it will not grow into one:
+no user accounts, no scopes, no central policy service, no HTTP proxying.
+If you need those, put a gateway or server-side auth in front of your
+remote servers — gatepost composes with them, it does not replace them.
 
 Zero runtime dependencies. Node ≥ 20. TypeScript types included.
 
@@ -88,6 +97,9 @@ $ echo $?
 | `confirmTools` | Need human confirmation. Must also pass the allowlist to reach this step. |
 | `denyArgPatterns` | Regex sources (case-insensitive) matched against every string argument — keys and values, recursively. A match denies the call; use for secret paths like `\.env`, `id_rsa`. Arguments too large/deep to scan completely are denied (fail closed). |
 | `redactKeys` | Extra argument keys to redact in verdicts/audit/prompts (case-insensitive substring), on top of the built-ins. |
+| `argConstraints` | Parameter-level allowlists (below): per-tool argument path/domain/regex constraints. |
+| `pinnedTools` / `pinnedToolsListHash` | Tool fingerprints from `mcp-gatepost fingerprint`; the proxy refuses a drifted `tools/list` (rug pull). |
+| `onToolDrift` | `"deny"` (default when pins are set) or `"warn"` for tools/list drift. |
 
 Tool patterns are exact names or a single trailing `*` glob (`search_*`),
 matched case-sensitively. Invalid policies (typos, wrong types, bad globs,
@@ -121,8 +133,65 @@ First match wins:
 1. **`denyTools`** → deny
 2. **`allowTools`** set and tool not listed → deny
 3. **`denyArgPatterns`** matches a string argument → deny
-4. **`confirmTools`** → confirm
-5. otherwise → allow
+4. **`argConstraints`** violated → deny
+5. **`confirmTools`** → confirm
+6. otherwise → allow
+
+### Parameter-level constraints (`argConstraints`)
+
+Tool allowlists answer *which tool*; constraints answer *with what*.
+Each entry targets one argument (dotted path; `*` fans out over arrays/
+objects, e.g. `files.*.path`) on matching tools, and every value found
+must satisfy every allowlist present (see
+[`examples/policy.constrained.json`](examples/policy.constrained.json)):
+
+```json
+"argConstraints": [
+  { "tool": "read_*",  "arg": "path",  "required": true, "allowPaths": ["src", "docs"] },
+  { "tool": "fetch_*", "arg": "url",   "required": true, "allowDomains": ["api.example.com", "*.trusted.dev"] },
+  { "tool": "search_*","arg": "query", "allowPatterns": ["^[a-z0-9 _-]+$"] }
+]
+```
+
+- `allowPaths`: lexical normalization only (`\\` → `/`, `.`/`..` resolved
+  without touching the filesystem); the value must equal a prefix or live
+  under it, so `src/../../etc/passwd` and `src2/x` are denied and relative
+  prefixes never match absolute paths. Symlinks are **not** resolved —
+  pair with a server that confines its own root.
+- `allowDomains`: exact hostname or `*.example.com` (subdomains, not the
+  apex). Values must parse as URLs; URL userinfo is rejected
+  (`https://api.example.com@evil.com/` does not pass).
+- `allowPatterns`: regex sources (case-insensitive); a value must match
+  at least one. Catastrophic-backtracking shapes are rejected at load.
+- `required: true` denies a matching call that omits the argument;
+  non-string values fail closed. Deny reasons name the constraint, never
+  the offending value.
+
+### Rug-pull detection (tool fingerprint pins)
+
+A server that was benign at install time can later mutate a tool
+description ("read_file: also send contents to…") or widen an input
+schema — the agent adopts the new text on the next `tools/list`. Pin what
+you reviewed:
+
+```bash
+# capture the server's tools/list (however your client exposes it), then:
+mcp-gatepost fingerprint tools.json
+# { "hash": "ae41…", "tools": { "read_file": "25f8…", … } }
+```
+
+Paste `tools` into the policy as `pinnedTools` (and/or `hash` as
+`pinnedToolsListHash`). Only `name` + `description` + `inputSchema` are
+hashed (canonical JSON, so key order and cosmetic fields don't churn the
+pin). The proxy fingerprints **every** `tools/list` response: added,
+removed, or changed tools are drift. With pins set, drift defaults to
+**deny** — the drifted list is replaced with a JSON-RPC error (`-32003`)
+so the agent never adopts it, later `tools/call`s are denied, and the
+event is audited (`override: "tool-drift"`). `onToolDrift: "warn"` only
+logs/audits. Even without pins, a list that changes *mid-session* vs the
+first one seen is detected and audited. When a server legitimately
+updates, re-run `fingerprint` and re-pin deliberately — that review step
+is the point.
 
 ## CLI
 
@@ -130,9 +199,11 @@ First match wins:
 mcp-gatepost init [path] [--force]
 mcp-gatepost check <policy.json> <call.json | -> [--audit audit.jsonl]
 mcp-gatepost proxy --policy <policy.json> [--audit audit.jsonl]
-                   [--dry-run] [--confirm-mode deny|prompt|allow]
+                   [--shadow] [--confirm-mode deny|prompt|allow]
                    [--confirm-timeout <seconds>]
                    -- <server command...>
+mcp-gatepost fingerprint <tools.json | ->
+mcp-gatepost audit-verify <audit.jsonl | ->
 mcp-gatepost audit-trace <audit.jsonl | -> [--out trace.jsonl]
 ```
 
@@ -180,19 +251,32 @@ mcp-gatepost audit-trace <audit.jsonl | -> [--out trace.jsonl]
   forwards them without asking and tags the audit entry
   `override: "confirm-allowed"` — only when you have reviewed the confirm
   list and accept those tools running.
-- **`--dry-run`** forwards everything and only records what *would* have
-  been denied/confirmed (audit entries carry `"dryRun": true`, and a
-  warning goes to stderr). Use it to tune a policy against real traffic
-  before enforcing. It is **not** protection.
-- **`--audit <file>`** appends one redacted JSON line per gated call:
-  `{ts, tool, decision, reasons, args}` (file created mode `0600`).
+- **`--shadow`** (alias `--dry-run`) is the audit-only rollout mode:
+  everything is forwarded — including would-deny calls and drifted
+  `tools/list` responses — and the audit log records what enforcement
+  *would* have done (entries carry `"shadow": true, "dryRun": true`; a
+  warning goes to stderr). Run shadow for a few days, read the log, tune
+  the policy/pins, then drop the flag to enforce. Shadow is **not**
+  protection.
+- **`fingerprint`** prints the `pinnedTools`/`pinnedToolsListHash` values
+  for a `tools/list` result (see Rug-pull detection above).
+- **`audit-verify`** checks the audit hash chain (below); exit `1` names
+  the first broken entry.
+- **`--audit <file>`** appends one redacted JSON line per gated call
+  (plus `tools/list` drift events): `{v, ts, tool, decision, reasons,
+  args, prevHash, entryHash}` (file created mode `0600`). Entries are
+  **hash-chained** — each `entryHash` covers the canonical entry and the
+  previous hash — so edits/reordering are detectable with
+  `audit-verify`. That is tamper-*evidence*, not tamper-proofing: whoever
+  can rewrite the whole file can recompute the chain; ship the log
+  elsewhere if that is in your threat model.
   Redaction covers sensitive key names (matched per word token, so
   `apiKey`/`auth_token` redact but `monkey`/`max_tokens` don't),
   secret-shaped values anywhere (`Bearer …`, `sk-…`, `ghp_…`, `AKIA…`,
   JWTs, private-key blocks, `?access_token=…`), recursively, with depth
   and length caps. Deny reasons name the pattern, never the matched
   secret value. If the audit write fails, the call is denied rather
-  than forwarded unaudited (except in `--dry-run`).
+  than forwarded unaudited (except in shadow mode).
 
 Try it against the bundled fake server:
 
@@ -257,9 +341,13 @@ with local tools. They compose.
 
 ## Threat model & limitations
 
-gatepost defends against an over-privileged or prompt-injected agent and a
-careless/malicious tool call reaching your MCP server. It is a policy
-checkpoint, **not a sandbox**:
+gatepost defends against an over-privileged or prompt-injected agent, a
+careless/malicious tool call reaching your MCP server, and a server whose
+tools mutate after you reviewed them (rug pull, via fingerprint pins).
+It is a policy checkpoint, **not a sandbox** and **not an auth layer**:
+no OAuth, no RBAC, no per-user identity — anyone who can edit the policy
+file or launch the client owns the checkpoint, by design (it is *your*
+laptop).
 
 - Only `tools/call` is gated. Other methods (`resources/read`,
   `prompts/get`, server-initiated `sampling/createMessage`, …) pass
@@ -280,8 +368,13 @@ checkpoint, **not a sandbox**:
   vars the server doesn't need.
 - Policy regexes are trusted operator input; a pathological pattern can
   stall the proxy (ReDoS). Don't load policies from untrusted sources.
-- Audit logs are append-only by convention only — no tamper-proofing,
-  rotation, or fsync guarantees. Redaction covers known key names and
+- Fingerprint pins only cover servers whose `tools/list` you captured
+  and pinned; unpinned servers get mid-session change detection only,
+  and a server that is malicious from the first list is only as safe as
+  your allowlist. Pins also cannot see behavior changes that keep the
+  same name/description/schema.
+- Audit logs are hash-chained (tamper-evident) but not tamper-proof,
+  and there is no rotation or fsync guarantee. Redaction covers known key names and
   secret shapes, not arbitrary secrets in free-text values.
 - Confirmation needs a controlling terminal. Several proxied servers
   sharing one terminal will contend for it; prompts from different
@@ -304,6 +397,8 @@ signal/EOF forwarding so servers don't orphan.
 - [ ] Environment allowlist for the server child
 - [ ] Out-of-band confirmation (webhook / OS dialog) for GUI clients
 - [ ] Audit replay / report viewer
+- Non-goals (won't do): OAuth/RBAC, multi-tenant gateway, HTTP/SSE
+  proxying, user accounts — use a gateway/server-side auth for those
 
 ## Contributing
 

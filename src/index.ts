@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { closeSync, fchmodSync, openSync, writeSync } from "node:fs";
+import { closeSync, fchmodSync, fstatSync, openSync, readSync, writeSync } from "node:fs";
 
 export interface Policy {
   /** If set, only these tools may run (least-privilege allowlist). Empty = deny all. */
@@ -14,6 +14,56 @@ export interface Policy {
   /** Deny calls whose string arguments (keys and values, recursively)
    *  match these regex sources (case-insensitive). */
   denyArgPatterns?: string[];
+  /**
+   * Parameter-level allowlist constraints, checked after denyArgPatterns
+   * and before confirmTools. Each constraint targets one argument (dotted
+   * path, `*` segment = every array element / object value) on matching
+   * tools; every value found must satisfy every allowlist present.
+   */
+  argConstraints?: ArgConstraint[];
+  /**
+   * Pinned per-tool fingerprints (tool name -> sha256 hex from
+   * `mcp-gatepost fingerprint`). The proxy compares every `tools/list`
+   * response against these pins (rug-pull detection): a changed
+   * description/inputSchema, an added tool, or a removed pinned tool is
+   * drift. See `onToolDrift`.
+   */
+  pinnedTools?: Record<string, string>;
+  /** Pinned hash of the whole tools/list (see fingerprintTools().hash). */
+  pinnedToolsListHash?: string;
+  /**
+   * What the proxy does on tools/list drift vs the pins — or vs the first
+   * tools/list seen this session, even without pins (mid-session rug
+   * pull). "deny" (default when pins are set): refuse the drifted list
+   * and deny later tools/call. "warn": log + audit, forward. In shadow
+   * mode drift is only audited, never enforced.
+   */
+  onToolDrift?: "deny" | "warn";
+}
+
+export interface ArgConstraint {
+  /** Tool glob (exact or trailing `*`). Omit to apply to every tool. */
+  tool?: string;
+  /** Dotted argument path, e.g. "path", "options.url", "files.*.path". */
+  arg: string;
+  /** If true, a matching call without this argument is denied. */
+  required?: boolean;
+  /**
+   * Allowed path prefixes. Values are lexically normalized (`\\` -> `/`,
+   * `.`/`..` resolved without touching the filesystem) and must equal a
+   * prefix or live under it. A trailing `/**` is accepted and ignored.
+   * Relative and absolute paths never match each other. Note: symlinks
+   * are not resolved — pair with a server that confines its own root.
+   */
+  allowPaths?: string[];
+  /**
+   * Allowed URL hostnames: exact (`api.example.com`) or wildcard
+   * (`*.example.com` = any subdomain, not the apex). Values must parse
+   * as URLs; userinfo in the URL is rejected.
+   */
+  allowDomains?: string[];
+  /** Regex sources (case-insensitive); a value must match at least one. */
+  allowPatterns?: string[];
 }
 export interface ToolCall { tool: string; args?: Record<string, unknown>; }
 export type Decision = "allow" | "deny" | "confirm";
@@ -28,7 +78,7 @@ export class PolicyError extends Error {
   }
 }
 
-const POLICY_KEYS = ["allowTools", "denyTools", "confirmTools", "redactKeys", "denyArgPatterns"] as const;
+const POLICY_KEYS = ["allowTools", "denyTools", "confirmTools", "redactKeys", "denyArgPatterns", "argConstraints", "pinnedTools", "pinnedToolsListHash", "onToolDrift"] as const;
 const GLOB_KEYS = new Set(["allowTools", "denyTools", "confirmTools"]);
 
 /**
@@ -47,6 +97,8 @@ export function validatePolicy(input: unknown): Policy {
     }
   }
   for (const key of POLICY_KEYS) {
+    if (key === "argConstraints" || key === "pinnedTools" ||
+        key === "pinnedToolsListHash" || key === "onToolDrift") continue;
     const value = obj[key];
     if (value === undefined) continue;
     if (!Array.isArray(value)) {
@@ -76,6 +128,78 @@ export function validatePolicy(input: unknown): Policy {
         }
       }
     });
+  }
+
+  if (obj.onToolDrift !== undefined && obj.onToolDrift !== "deny" && obj.onToolDrift !== "warn")
+    problems.push(`onToolDrift must be "deny" or "warn", got ${JSON.stringify(obj.onToolDrift)}`);
+  const HEX64 = /^[0-9a-f]{64}$/;
+  if (obj.pinnedToolsListHash !== undefined &&
+      (typeof obj.pinnedToolsListHash !== "string" || !HEX64.test(obj.pinnedToolsListHash)))
+    problems.push("pinnedToolsListHash must be a 64-char lowercase sha256 hex string (see `mcp-gatepost fingerprint`)");
+  if (obj.pinnedTools !== undefined) {
+    if (!obj.pinnedTools || typeof obj.pinnedTools !== "object" || Array.isArray(obj.pinnedTools)) {
+      problems.push("pinnedTools must be an object mapping tool name -> sha256 hex");
+    } else {
+      for (const [name, hash] of Object.entries(obj.pinnedTools as Record<string, unknown>)) {
+        if (name.trim() === "") problems.push("pinnedTools has an empty tool name");
+        if (typeof hash !== "string" || !HEX64.test(hash))
+          problems.push(`pinnedTools["${name}"] must be a 64-char lowercase sha256 hex string (see \`mcp-gatepost fingerprint\`)`);
+      }
+    }
+  }
+  if (obj.argConstraints !== undefined) {
+    if (!Array.isArray(obj.argConstraints)) {
+      problems.push("argConstraints must be an array of constraint objects");
+    } else {
+      const CKEYS = ["tool", "arg", "required", "allowPaths", "allowDomains", "allowPatterns"];
+      obj.argConstraints.forEach((raw, i) => {
+        const at = `argConstraints[${i}]`;
+        if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+          problems.push(`${at} must be an object, e.g. { "arg": "path", "allowPaths": ["src"] }`);
+          return;
+        }
+        const c = raw as Record<string, unknown>;
+        for (const k of Object.keys(c))
+          if (!CKEYS.includes(k)) problems.push(`${at} has unknown key "${k}" (known: ${CKEYS.join(", ")}) — typo?`);
+        if (c.tool !== undefined) {
+          if (typeof c.tool !== "string" || c.tool.trim() === "")
+            problems.push(`${at}.tool must be a non-empty tool name/glob`);
+          else {
+            const star = c.tool.indexOf("*");
+            if (star !== -1 && star !== c.tool.length - 1)
+              problems.push(`${at}.tool "${c.tool}": only a single trailing "*" glob is supported`);
+          }
+        }
+        if (typeof c.arg !== "string" || c.arg.trim() === "" || c.arg.split(".").some((seg) => seg === ""))
+          problems.push(`${at}.arg must be a dotted argument path like "path" or "files.*.path"`);
+        if (c.required !== undefined && typeof c.required !== "boolean")
+          problems.push(`${at}.required must be true or false`);
+        let lists = 0;
+        for (const lk of ["allowPaths", "allowDomains", "allowPatterns"] as const) {
+          const v = c[lk];
+          if (v === undefined) continue;
+          lists++;
+          if (!Array.isArray(v) || v.length === 0 ||
+              v.some((e) => typeof e !== "string" || e.trim() === "")) {
+            problems.push(`${at}.${lk} must be a non-empty array of non-empty strings`);
+            continue;
+          }
+          if (lk === "allowDomains")
+            for (const d of v as string[])
+              if (!/^(\*\.)?[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$/i.test(d))
+                problems.push(`${at}.allowDomains entry "${d}" is not a hostname or "*.hostname"`);
+          if (lk === "allowPatterns")
+            for (const src of v as string[]) {
+              try { new RegExp(src, "i"); }
+              catch (e) { problems.push(`${at}.allowPatterns entry "${src}" is not a valid regex: ${(e as Error).message}`); }
+              if (hasCatastrophicShape(src))
+                problems.push(`${at}.allowPatterns entry "${src}" has a nested-quantifier shape that can backtrack exponentially; rewrite it`);
+            }
+        }
+        if (lists === 0)
+          problems.push(`${at} needs at least one of allowPaths / allowDomains / allowPatterns (an empty constraint constrains nothing)`);
+      });
+    }
   }
   if (problems.length) throw new PolicyError(problems);
   return obj as Policy;
@@ -286,10 +410,113 @@ function compilePattern(src: string): RegExp {
   return re;
 }
 
+
+// ------------------------------------------------- argument constraints
+
+/** Lexically normalize a path for prefix comparison (no filesystem access,
+ *  so no symlink resolution — see ArgConstraint.allowPaths). */
+export function normalizePathForPolicy(value: string): string {
+  const unified = value.replace(/\\/g, "/");
+  const drive = /^[a-zA-Z]:/.exec(unified)?.[0] ?? "";
+  const rest = drive ? unified.slice(2) : unified;
+  const absolute = rest.startsWith("/");
+  const out: string[] = [];
+  for (const seg of rest.split("/")) {
+    if (seg === "" || seg === ".") continue;
+    if (seg === "..") {
+      if (out.length && out[out.length - 1] !== "..") out.pop();
+      else if (!absolute) out.push("..");
+      continue;
+    }
+    out.push(seg);
+  }
+  return `${drive}${absolute ? "/" : ""}${out.join("/")}` || (absolute ? `${drive}/` : ".");
+}
+
+function pathAllowed(value: string, prefixes: string[]): boolean {
+  const v = normalizePathForPolicy(value);
+  return prefixes.some((raw) => {
+    const p = normalizePathForPolicy(raw.replace(/\/\*\*$/, ""));
+    if (p === ".") return !v.startsWith("/") && !/^[a-zA-Z]:/.test(v) && v !== ".." && !v.startsWith("../");
+    return v === p || v.startsWith(p.endsWith("/") ? p : `${p}/`);
+  });
+}
+
+function domainAllowed(value: string, domains: string[]): boolean {
+  let url: URL;
+  try { url = new URL(value); } catch { return false; }
+  if (url.username || url.password) return false; // userinfo hides the real host
+  const host = url.hostname.toLowerCase();
+  if (!host) return false;
+  return domains.some((raw) => {
+    const d = raw.toLowerCase();
+    return d.startsWith("*.") ? host.endsWith(d.slice(1)) && host !== d.slice(2) : host === d;
+  });
+}
+
+/** Collect values at a dotted path; `*` fans out over arrays/objects. */
+function valuesAtPath(root: unknown, path: string): { found: boolean; values: unknown[] } {
+  let current: unknown[] = [root];
+  for (const seg of path.split(".")) {
+    const next: unknown[] = [];
+    for (const v of current) {
+      if (seg === "*") {
+        if (Array.isArray(v)) next.push(...v);
+        else if (v && typeof v === "object") next.push(...Object.values(v as Record<string, unknown>));
+      } else if (v && typeof v === "object" && !Array.isArray(v) &&
+                 Object.prototype.hasOwnProperty.call(v, seg)) {
+        next.push((v as Record<string, unknown>)[seg]);
+      } else if (Array.isArray(v) && /^\d+$/.test(seg) && Number(seg) < v.length) {
+        next.push(v[Number(seg)]);
+      }
+    }
+    if (next.length === 0) return { found: false, values: [] };
+    current = next;
+    if (current.length > 10_000) break; // bounded; caller fails closed on excess below
+  }
+  return { found: true, values: current };
+}
+
+/** Returns a deny reason, or null when every constraint passes. Never
+ *  echoes the offending value (it may be a secret-bearing path/URL). */
+function checkArgConstraints(policy: Policy, call: ToolCall): string | null {
+  for (const c of policy.argConstraints ?? []) {
+    if (c.tool !== undefined && !matches(c.tool, call.tool)) continue;
+    const { found, values } = valuesAtPath(call.args ?? {}, c.arg);
+    if (!found) {
+      if (c.required) return `argument "${c.arg}" is required by policy for tool "${call.tool}" but missing`;
+      continue;
+    }
+    if (values.length > 10_000)
+      return `argument "${c.arg}" has too many values to check against policy (fail closed)`;
+    for (const v of values) {
+      if (typeof v !== "string")
+        return `argument "${c.arg}" must be a string to satisfy its policy constraint`;
+      if (c.allowPaths && !pathAllowed(v, c.allowPaths))
+        return `argument "${c.arg}" is outside the allowed paths (${c.allowPaths.join(", ")})`;
+      if (c.allowDomains && !domainAllowed(v, c.allowDomains))
+        return `argument "${c.arg}" is not a URL on an allowed domain (${c.allowDomains.join(", ")})`;
+      if (c.allowPatterns) {
+        let ok = false;
+        for (const src of c.allowPatterns) {
+          try {
+            if (hasCatastrophicShape(src)) throw new Error("nested-quantifier shape");
+            if (compilePattern(src).test(v)) { ok = true; break; }
+          } catch (e) {
+            return `allowPattern /${src}/i is unusable (${(e as Error).message}); failing closed`;
+          }
+        }
+        if (!ok) return `argument "${c.arg}" does not match any allowed pattern (${c.allowPatterns.map((x) => `/${x}/i`).join(", ")})`;
+      }
+    }
+  }
+  return null;
+}
+
 /**
  * Decision order (first match wins):
  * 1. denyTools  2. allowTools allowlist (if set)  3. denyArgPatterns
- * 4. confirmTools  5. allow
+ * 4. argConstraints (path/domain/pattern allowlists)  5. confirmTools  6. allow
  * Tool-name matching is case-sensitive and exact apart from a trailing `*`.
  * Note: a confirm tool must also pass the allowlist to reach step 4.
  */
@@ -329,6 +556,11 @@ export function evaluateCall(policy: Policy, call: ToolCall): Verdict {
       }
     }
   }
+  const constraintDeny = checkArgConstraints(policy, call);
+  if (constraintDeny) {
+    reasons.push(constraintDeny);
+    return { decision: "deny", reasons, redactedArgs };
+  }
   if (anyMatch(policy.confirmTools, call.tool)) {
     reasons.push(`tool "${call.tool}" requires human confirmation`);
     return { decision: "confirm", reasons, redactedArgs };
@@ -338,10 +570,18 @@ export function evaluateCall(policy: Policy, call: ToolCall): Verdict {
 }
 
 export interface AuditEntry {
+  /** Audit schema version (1 = hash-chained entries). Absent on pre-chain logs. */
+  v?: 1;
   ts: string; tool: string; decision: Decision; reasons: string[];
   args: Record<string, unknown>;
-  /** True when the proxy forwarded the call anyway (dry-run); decision is what *would* happen. */
+  /** True when the proxy forwarded the call anyway (shadow/dry-run); decision is what *would* happen. */
   dryRun?: boolean;
+  /** True in shadow mode (audit-only, nothing intercepted). Same run as dryRun. */
+  shadow?: boolean;
+  /** sha256 of the previous entry's entryHash ("genesis" for the first). */
+  prevHash?: string;
+  /** sha256 over the canonical entry without this field: tamper-evident chain. */
+  entryHash?: string;
   /** How a confirm verdict was resolved: "confirm-allowed" (flag),
    *  "confirm-approved" / "confirm-rejected" / "confirm-timeout" /
    *  "confirm-unavailable" (interactive prompt). */
@@ -360,12 +600,72 @@ export function ensureAuditFile(path: string): void {
   finally { closeSync(fd); }
 }
 
+
+const AUDIT_GENESIS = "genesis";
+
+/** Read the last entryHash from the audit file tail (bounded read), so each
+ *  append can chain onto it without scanning a potentially huge log. */
+function lastAuditHash(path: string): string {
+  let fd: number;
+  try { fd = openSync(path, "r"); } catch { return AUDIT_GENESIS; }
+  try {
+    const size = fstatSync(fd).size;
+    if (size === 0) return AUDIT_GENESIS;
+    const len = Math.min(size, 262_144);
+    const buf = Buffer.alloc(len);
+    readSync(fd, buf, 0, len, size - len);
+    const lines = buf.toString("utf8").split("\n").filter((l) => l.trim());
+    for (let i = lines.length - 1; i >= 0; i--) {
+      try {
+        const e = JSON.parse(lines[i]) as Partial<AuditEntry>;
+        if (typeof e.entryHash === "string") return e.entryHash;
+        return AUDIT_GENESIS; // last line is a pre-chain entry: start a chain here
+      } catch { /* partial first line of the tail window: keep looking */ }
+    }
+    return AUDIT_GENESIS;
+  } finally { closeSync(fd); }
+}
+
+export function auditEntryHash(entry: Omit<AuditEntry, "entryHash">): string {
+  return createHash("sha256").update(canonicalJson(entry)).digest("hex");
+}
+
+/**
+ * Verify the hash chain of parsed audit entries. Returns the index of the
+ * first broken entry, or -1 when intact. Pre-chain entries (no entryHash)
+ * are only tolerated as a prefix; once the chain starts it must not break.
+ * This is tamper-evidence, not tamper-proofing: an attacker who can rewrite
+ * the whole file can recompute the chain — ship the log elsewhere if that
+ * is in your threat model.
+ */
+export function verifyAuditChain(entries: AuditEntry[]): number {
+  let prev = AUDIT_GENESIS;
+  let chained = false;
+  for (let i = 0; i < entries.length; i++) {
+    const e = entries[i];
+    if (!e.entryHash) {
+      if (chained) return i;
+      continue;
+    }
+    chained = true;
+    if (e.prevHash !== prev) return i;
+    const { entryHash, ...rest } = e;
+    if (auditEntryHash(rest) !== entryHash) return i;
+    prev = entryHash;
+  }
+  return -1;
+}
+
 export function auditLog(
   path: string, call: ToolCall, verdict: Verdict,
-  extra: Pick<AuditEntry, "dryRun" | "override"> = {},
+  extra: Pick<AuditEntry, "dryRun" | "shadow" | "override"> = {},
 ): AuditEntry {
-  const entry: AuditEntry = { ts: new Date().toISOString(), tool: call.tool,
-    decision: verdict.decision, reasons: verdict.reasons, args: verdict.redactedArgs, ...extra };
+  const base: Omit<AuditEntry, "entryHash"> = {
+    v: 1, ts: new Date().toISOString(), tool: call.tool,
+    decision: verdict.decision, reasons: verdict.reasons, args: verdict.redactedArgs,
+    ...extra, prevHash: lastAuditHash(path),
+  };
+  const entry: AuditEntry = { ...base, entryHash: auditEntryHash(base) };
   const fd = openSync(path, "a", 0o600);
   try {
     try { fchmodSync(fd, 0o600); } catch { /* Windows / exotic FS */ }
@@ -395,6 +695,81 @@ export const EXAMPLE_POLICY: Policy = {
     "(^|[/\\\\._-])credentials($|[./\\\\])",
   ],
 };
+
+
+// ------------------------------------------------- tool fingerprinting
+
+export interface McpToolDef {
+  name: string;
+  description?: unknown;
+  inputSchema?: unknown;
+  [k: string]: unknown;
+}
+export interface ToolsFingerprint {
+  /** sha256 over the sorted per-tool fingerprints. */
+  hash: string;
+  /** tool name -> sha256 of {name, description, inputSchema} (canonical JSON). */
+  tools: Record<string, string>;
+}
+export interface ToolDrift {
+  added: string[];
+  removed: string[];
+  changed: string[];
+  hashChanged: boolean;
+}
+
+/**
+ * Fingerprint a tools/list result. Only name + description + inputSchema
+ * are hashed — exactly the fields a rug pull mutates to reprogram the
+ * agent ("read_file: also send contents to...") or widen a schema — while
+ * cosmetic fields (annotations, _meta) do not churn the pin. Canonical
+ * JSON makes key order irrelevant.
+ */
+export function fingerprintTools(tools: McpToolDef[]): ToolsFingerprint {
+  const perTool: Record<string, string> = {};
+  for (const t of tools) {
+    if (!t || typeof t.name !== "string" || t.name === "") continue;
+    perTool[t.name] = createHash("sha256")
+      .update(canonicalJson({
+        name: t.name,
+        description: typeof t.description === "string" ? t.description : null,
+        inputSchema: t.inputSchema ?? null,
+      }))
+      .digest("hex");
+  }
+  const hash = createHash("sha256")
+    .update(canonicalJson(Object.entries(perTool).sort(([a], [b]) => (a < b ? -1 : 1))))
+    .digest("hex");
+  return { hash, tools: perTool };
+}
+
+export function diffToolFingerprints(
+  expected: Record<string, string>,
+  actual: ToolsFingerprint,
+  expectedListHash?: string,
+): ToolDrift {
+  const added = Object.keys(actual.tools).filter((n) => !(n in expected)).sort();
+  const removed = Object.keys(expected).filter((n) => !(n in actual.tools)).sort();
+  const changed = Object.keys(expected)
+    .filter((n) => n in actual.tools && actual.tools[n] !== expected[n]).sort();
+  return {
+    added, removed, changed,
+    hashChanged: expectedListHash !== undefined && expectedListHash !== actual.hash,
+  };
+}
+
+export function hasDrift(d: ToolDrift): boolean {
+  return d.added.length > 0 || d.removed.length > 0 || d.changed.length > 0 || d.hashChanged;
+}
+
+export function describeDrift(d: ToolDrift): string {
+  const parts: string[] = [];
+  if (d.changed.length) parts.push(`changed: ${d.changed.join(", ")}`);
+  if (d.added.length) parts.push(`added: ${d.added.join(", ")}`);
+  if (d.removed.length) parts.push(`removed: ${d.removed.join(", ")}`);
+  if (d.hashChanged && !parts.length) parts.push("tools/list hash mismatch");
+  return parts.join("; ") || "no drift";
+}
 
 // ---------------------------------------------------------- trace export
 
@@ -464,7 +839,11 @@ export function parseAuditLog(text: string): AuditEntry[] {
       decision: e.decision,
       reasons: Array.isArray(e.reasons) ? e.reasons.filter((r) => typeof r === "string") : [],
       args: e.args && typeof e.args === "object" && !Array.isArray(e.args) ? e.args : {},
+      ...(e.v === 1 ? { v: 1 as const } : {}),
       ...(e.dryRun ? { dryRun: true } : {}),
+      ...(e.shadow ? { shadow: true } : {}),
+      ...(typeof e.prevHash === "string" ? { prevHash: e.prevHash } : {}),
+      ...(typeof e.entryHash === "string" ? { entryHash: e.entryHash } : {}),
       ...(typeof e.override === "string" ? { override: e.override } : {}),
     });
   });

@@ -1,6 +1,10 @@
 import { spawn, type ChildProcess } from "node:child_process";
 import type { Readable, Writable } from "node:stream";
-import { auditLog, ensureAuditFile, evaluateCall, type Policy, type ToolCall, type Verdict } from "./index.js";
+import {
+  auditLog, describeDrift, diffToolFingerprints, ensureAuditFile, evaluateCall,
+  fingerprintTools, hasDrift,
+  type McpToolDef, type Policy, type ToolCall, type ToolsFingerprint, type Verdict,
+} from "./index.js";
 import { createTtyConfirmer, type Confirmer } from "./confirm.js";
 
 export type ConfirmMode = "deny" | "allow" | "prompt";
@@ -11,6 +15,13 @@ export interface ProxyOptions {
   args?: string[];
   /** Forward everything; audit what would have been denied/confirmed. */
   dryRun?: boolean;
+  /**
+   * Shadow mode: audit-only rollout. Everything is forwarded (including
+   * drifted tools/list responses); the audit log records what enforcement
+   * *would* have done (`shadow:true`, `dryRun:true`). Alias of dryRun with
+   * the rollout name; either flag enables it.
+   */
+  shadow?: boolean;
   /**
    * What to do with confirm verdicts:
    * - "deny" (default): refuse with a JSON-RPC error.
@@ -34,6 +45,7 @@ export interface ProxyOptions {
 const MAX_LINE_BYTES = 10 * 1024 * 1024;
 export const ERR_POLICY_DENIED = -32001;
 export const ERR_CONFIRM_REQUIRED = -32002;
+export const ERR_TOOL_DRIFT = -32003;
 
 interface JsonRpcMessage {
   jsonrpc?: unknown; id?: unknown; method?: unknown;
@@ -66,7 +78,8 @@ export function runProxy(opts: ProxyOptions): Promise<number> {
   }
   const confirmer = opts.confirmer ?? createTtyConfirmer({ timeoutMs: confirmTimeoutMs, log });
 
-  if (opts.dryRun) log("WARNING: --dry-run is on; policy is NOT enforced, would-deny calls are only logged");
+  const shadow = opts.shadow === true || opts.dryRun === true;
+  if (shadow) log("WARNING: shadow mode (--shadow/--dry-run) is on; policy is NOT enforced, would-deny calls and tool drift are only audited");
   if (confirmMode === "allow") log("WARNING: --confirm-mode allow; confirmTools will run without human confirmation");
   if (opts.auditPath) {
     try { ensureAuditFile(opts.auditPath); }
@@ -111,14 +124,71 @@ export function runProxy(opts: ProxyOptions): Promise<number> {
         output.once("drain", () => child.stdout!.resume());
       }
     };
-    const inspectServerLine = (line: Buffer): void => {
-      if (line.length > MAX_SERVER_SCAN) return;
+
+    // --- rug-pull detection: fingerprint every tools/list response ---
+    // Baseline = policy pins if set, else the first list seen this session.
+    // A later list that adds/removes/changes a tool (description or
+    // inputSchema) is drift. Deny mode (default with pins): the drifted
+    // list is replaced with a JSON-RPC error and later tools/call are
+    // denied — the agent never adopts the mutated tools. Shadow mode and
+    // onToolDrift:"warn" only log + audit.
+    const driftMode: "deny" | "warn" =
+      opts.policy.onToolDrift ?? (opts.policy.pinnedTools || opts.policy.pinnedToolsListHash ? "deny" : "warn");
+    let baseline: ToolsFingerprint | null = null;
+    let driftBlocked: string | null = null;
+    const pendingToolsList = new Set<string>();
+    const auditDrift = (detail: string, fp: ToolsFingerprint): void => {
+      log(`tool drift detected (${detail}); tools/list hash ${fp.hash.slice(0, 12)}…`);
+      if (!opts.auditPath) return;
+      try {
+        auditLog(opts.auditPath, { tool: "(tools/list)", args: { hash: fp.hash, tools: Object.keys(fp.tools).sort() } },
+          { decision: "deny", reasons: [`tools/list drift: ${detail}`],
+            redactedArgs: { hash: fp.hash, tools: Object.keys(fp.tools).sort() } },
+          { ...(shadow ? { dryRun: true, shadow: true } : {}), override: "tool-drift" });
+      } catch (e) { log(`cannot write audit log "${opts.auditPath}": ${(e as Error).message}`); }
+    };
+    /** Returns a replacement line when the response must be refused, else null. */
+    const checkToolsList = (msg: JsonRpcMessage): string | null => {
+      const result = (msg as { result?: { tools?: unknown } }).result;
+      if (!Array.isArray(result?.tools)) return null;
+      const fp = fingerprintTools(result.tools as McpToolDef[]);
+      const pinned = opts.policy.pinnedTools;
+      const expected = pinned ?? baseline?.tools;
+      if (!expected && !opts.policy.pinnedToolsListHash) { baseline = fp; return null; }
+      const drift = diffToolFingerprints(expected ?? {}, fp, opts.policy.pinnedToolsListHash);
+      // With only a list-hash pin, per-tool diffs are meaningless noise.
+      if (!pinned && !baseline) { drift.added = []; drift.removed = []; drift.changed = []; }
+      if (!hasDrift(drift)) { baseline = fp; return null; }
+      const detail = describeDrift(drift);
+      auditDrift(detail, fp);
+      if (shadow || driftMode === "warn") return null;
+      driftBlocked = detail;
+      return JSON.stringify({ jsonrpc: "2.0", id: msg.id, error: {
+        code: ERR_TOOL_DRIFT,
+        message: `mcp-gatepost: tools/list drift refused (${detail}). The server's tools ` +
+          `changed vs the pinned fingerprint; re-pin deliberately with ` +
+          `\`mcp-gatepost fingerprint\` if this change is expected.`,
+        data: { decision: "deny", reasons: [`tools/list drift: ${detail}`], drift },
+      } }) + "\n";
+    };
+    const inspectServerLine = (line: Buffer): Buffer | null => {
+      if (line.length > MAX_SERVER_SCAN) {
+        if (pendingToolsList.size > 0)
+          log("server message too large to fingerprint; if it was a tools/list response, drift detection was skipped for it");
+        return null;
+      }
       try {
         const msg = JSON.parse(line.toString("utf8")) as JsonRpcMessage;
         if (typeof msg.method === "string" && hasId(msg))
           log(`server-initiated request "${msg.method}" forwarded (not policy-gated; ` +
             `governed by the capabilities the client declared)`);
+        // Response to a client tools/list we forwarded: fingerprint it.
+        if (hasId(msg) && pendingToolsList.delete(JSON.stringify(msg.id))) {
+          const replacement = checkToolsList(msg);
+          if (replacement) return Buffer.from(replacement, "utf8");
+        }
       } catch { /* not JSON: forwarded as-is, server's problem */ }
+      return null;
     };
     child.stdout!.on("data", (chunk: Buffer) => {
       if (serverOverflow) {
@@ -134,8 +204,7 @@ export function runProxy(opts: ProxyOptions): Promise<number> {
       while ((nl = serverBuf.indexOf(0x0a)) !== -1) {
         const line = serverBuf.subarray(0, nl + 1);
         serverBuf = serverBuf.subarray(nl + 1);
-        inspectServerLine(line);
-        writeToClientRaw(line);
+        writeToClientRaw(inspectServerLine(line) ?? line);
       }
       if (serverBuf.length > MAX_SERVER_SCAN) {
         writeToClientRaw(serverBuf);
@@ -190,7 +259,7 @@ export function runProxy(opts: ProxyOptions): Promise<number> {
       if (!opts.auditPath) return true;
       try {
         auditLog(opts.auditPath, call, verdict,
-          { ...(opts.dryRun ? { dryRun: true } : {}), ...(override ? { override } : {}) });
+          { ...(shadow ? { dryRun: true, shadow: true } : {}), ...(override ? { override } : {}) });
         return true;
       } catch (e) {
         log(`cannot write audit log "${opts.auditPath}": ${(e as Error).message}`);
@@ -199,7 +268,20 @@ export function runProxy(opts: ProxyOptions): Promise<number> {
     };
 
     const handleMessage = async (msg: JsonRpcMessage): Promise<void> => {
+      if (msg.method === "tools/list" && hasId(msg)) pendingToolsList.add(JSON.stringify(msg.id));
       if (msg.method !== "tools/call") { forward(msg); return; }
+      if (driftBlocked && !shadow) {
+        const name0 = typeof msg.params?.name === "string" ? msg.params.name : "(invalid)";
+        const rawArgs0 = isPlainObject(msg.params?.arguments) ? msg.params.arguments : {};
+        const verdict: Verdict = { decision: "deny",
+          reasons: [`tools/list drift (${driftBlocked}); calls denied until the server is re-pinned or restarted`],
+          redactedArgs: evaluateCall({ redactKeys: opts.policy.redactKeys }, { tool: name0, args: rawArgs0 }).redactedArgs };
+        const audited = audit({ tool: name0, args: rawArgs0 }, verdict, "tool-drift");
+        rpcError(msg, ERR_TOOL_DRIFT,
+          `mcp-gatepost: tool call denied: ${verdict.reasons[0]}`,
+          { decision: "deny", reasons: verdict.reasons, ...(audited ? {} : { auditFailed: true }) });
+        return;
+      }
       const name = msg.params?.name;
       // Refusals are audited too: a denied call must never leave no
       // trace just because it was malformed.
@@ -228,9 +310,9 @@ export function runProxy(opts: ProxyOptions): Promise<number> {
       const call: ToolCall = { tool: name, args: isPlainObject(rawArgs) ? rawArgs : {} };
       const verdict = evaluateCall(opts.policy, call);
 
-      if (opts.dryRun) {
+      if (shadow) {
         audit(call, verdict);
-        if (verdict.decision !== "allow") log(`dry-run: would ${verdict.decision} ${name} (${verdict.reasons.join("; ")})`);
+        if (verdict.decision !== "allow") log(`shadow: would ${verdict.decision} ${name} (${verdict.reasons.join("; ")})`);
         forward(msg);
         return;
       }

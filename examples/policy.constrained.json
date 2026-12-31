@@ -1,0 +1,13 @@
+{
+  "allowTools": ["read_*", "list_*", "write_file", "fetch_*", "search_*"],
+  "denyTools": ["exec_*", "delete_*"],
+  "confirmTools": ["write_file"],
+  "denyArgPatterns": ["\\.env(?!\\.(example|sample|template|dist)($|[/\\\\\\s\"']))", "\\.ssh[/\\\\]"],
+  "argConstraints": [
+    { "tool": "read_*", "arg": "path", "required": true, "allowPaths": ["src", "docs"] },
+    { "tool": "write_file", "arg": "path", "required": true, "allowPaths": ["src"] },
+    { "tool": "fetch_*", "arg": "url", "required": true, "allowDomains": ["api.example.com", "*.trusted.dev"] },
+    { "tool": "search_*", "arg": "query", "allowPatterns": ["^[a-z0-9 _-]+$"] }
+  ],
+  "onToolDrift": "deny"
+}

@@ -1,9 +1,9 @@
 #!/usr/bin/env node
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import {
-  auditLog, auditToTraceJsonl, ensureAuditFile, evaluateCall, parseAuditLog,
-  validatePolicy, PolicyError, EXAMPLE_POLICY,
-  type Policy, type ToolCall,
+  auditLog, auditToTraceJsonl, ensureAuditFile, evaluateCall, fingerprintTools,
+  parseAuditLog, validatePolicy, verifyAuditChain, PolicyError, EXAMPLE_POLICY,
+  type McpToolDef, type Policy, type ToolCall,
 } from "./index.js";
 import { runProxy } from "./proxy.js";
 
@@ -23,12 +23,25 @@ Usage:
       Sit between an MCP client (stdio) and a server command, enforcing
       the policy on every tools/call. Options:
         --audit <file>          append redacted audit entries (JSONL)
-        --dry-run               forward everything; log would-deny/confirm
+        --shadow                audit-only rollout: forward everything,
+                                audit what would be denied/confirmed and
+                                any tools/list drift (alias: --dry-run)
         --confirm-mode <mode>   deny (default) | prompt | allow
                                 "prompt" asks a human on the controlling
                                 terminal (/dev/tty); timeout or no terminal
                                 denies. "allow" forwards without asking.
         --confirm-timeout <s>   seconds to wait for an answer (default 30)
+
+  mcp-gatepost fingerprint <tools.json | ->
+      Fingerprint a tools/list result ({"tools":[...]}, a bare array, or a
+      JSON-RPC response). Prints {"hash", "tools"} — paste "tools" into the
+      policy as pinnedTools (and/or "hash" as pinnedToolsListHash) so the
+      proxy refuses a rug-pulled tool list. Re-run and re-pin deliberately
+      when a server legitimately updates its tools.
+
+  mcp-gatepost audit-verify <audit.jsonl | ->
+      Verify the audit log hash chain. Exit 0 intact, 1 broken (prints the
+      first broken line), 2 unreadable/invalid.
 
   mcp-gatepost audit-trace <audit.jsonl | -> [--out trace.jsonl]
       Convert an audit log to an agent-flight-recorder cassette (JSONL,
@@ -145,7 +158,7 @@ async function main(): Promise<void> {
         (!Number.isFinite(confirmTimeoutMs) || confirmTimeoutMs <= 0 || confirmTimeoutMs > 600_000)) {
       fail(`--confirm-timeout must be a number of seconds in (0, 600], got "${timeoutRaw}"`);
     }
-    const known = new Set(["--policy", "--audit", "--confirm-mode", "--confirm-timeout", "--dry-run"]);
+    const known = new Set(["--policy", "--audit", "--confirm-mode", "--confirm-timeout", "--dry-run", "--shadow"]);
     for (const a of opts) {
       if (a.startsWith("--") && !known.has(a)) fail(`unknown proxy option "${a}" (see --help)`);
     }
@@ -154,12 +167,57 @@ async function main(): Promise<void> {
       policy,
       command: serverCmd[0],
       args: serverCmd.slice(1),
-      dryRun: opts.includes("--dry-run"),
+      shadow: opts.includes("--shadow") || opts.includes("--dry-run"),
       confirmMode: confirmMode as "deny" | "allow" | "prompt",
       confirmTimeoutMs,
       auditPath: flagValue(opts, "--audit"),
     });
     process.exit(code);
+  }
+
+
+  if (cmd === "fingerprint") {
+    const [, toolsPath] = args;
+    if (!toolsPath || args.length > 2)
+      fail("usage: mcp-gatepost fingerprint <tools.json | ->");
+    let raw: string;
+    if (toolsPath === "-") raw = readFileSync(0, "utf8");
+    else {
+      try { raw = readFileSync(toolsPath, "utf8"); }
+      catch (e) { fail(`cannot read tools file "${toolsPath}": ${(e as Error).message}`); }
+    }
+    let parsed: unknown;
+    try { parsed = JSON.parse(raw!); }
+    catch (e) { fail(`tools file is not valid JSON: ${(e as Error).message}`); }
+    const tools = Array.isArray(parsed) ? parsed
+      : (parsed as { tools?: unknown })?.tools ??
+        (parsed as { result?: { tools?: unknown } })?.result?.tools;
+    if (!Array.isArray(tools) || tools.some((t) => !t || typeof (t as McpToolDef).name !== "string"))
+      fail('expected {"tools":[{"name":...}, ...]}, a bare tool array, or a JSON-RPC tools/list response');
+    console.log(JSON.stringify(fingerprintTools(tools as McpToolDef[]), null, 2));
+    return;
+  }
+
+  if (cmd === "audit-verify") {
+    const [, auditPath] = args;
+    if (!auditPath || args.length > 2)
+      fail("usage: mcp-gatepost audit-verify <audit.jsonl | ->");
+    let raw: string;
+    if (auditPath === "-") raw = readFileSync(0, "utf8");
+    else {
+      try { raw = readFileSync(auditPath, "utf8"); }
+      catch (e) { fail(`cannot read audit log "${auditPath}": ${(e as Error).message}`); }
+    }
+    let entries;
+    try { entries = parseAuditLog(raw!); }
+    catch (e) { fail((e as Error).message); }
+    const broken = verifyAuditChain(entries!);
+    if (broken === -1) {
+      console.log(`audit chain intact (${entries!.length} entries)`);
+      return;
+    }
+    console.error(`mcp-gatepost: audit chain broken at entry ${broken + 1} of ${entries!.length} (edited, reordered, or truncated log?)`);
+    process.exit(1);
   }
 
   if (cmd === "audit-trace") {
