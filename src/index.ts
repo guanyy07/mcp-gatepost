@@ -55,6 +55,33 @@ export interface Policy {
    * forwarded ungated.
    */
   allowMethods?: string[];
+  /**
+   * Call budgets / circuit breakers (proxy only, per session). Each
+   * limit targets a tool glob (omit `tool` for every tool) and may set
+   * any combination of: `maxCalls` per sliding `windowMs` (default
+   * 60s), `maxSessionCalls` total, and `maxRepeats` — the same tool
+   * with byte-identical arguments more than N times, the signature of
+   * an agent stuck in a loop. A call that would exceed any matching
+   * limit is denied (`-32004`) and audited; denied calls do not
+   * consume budget, so a window recovers on its own. Shadow mode
+   * audits would-denies and forwards. This is the runaway-cost /
+   * infinite-loop guard the allow/deny policy cannot express: every
+   * individual call is allowed, the thousandth is not.
+   */
+  limits?: CallLimit[];
+}
+
+export interface CallLimit {
+  /** Tool glob (exact or trailing `*`). Omit to apply to every tool. */
+  tool?: string;
+  /** Max forwarded calls per sliding window. */
+  maxCalls?: number;
+  /** Sliding-window length for `maxCalls`. Default 60000. */
+  windowMs?: number;
+  /** Max forwarded calls for the whole proxy session. */
+  maxSessionCalls?: number;
+  /** Max forwarded calls with identical tool + arguments. */
+  maxRepeats?: number;
 }
 
 export interface ArgConstraint {
@@ -94,7 +121,7 @@ export class PolicyError extends Error {
   }
 }
 
-const POLICY_KEYS = ["allowTools", "denyTools", "confirmTools", "redactKeys", "denyArgPatterns", "argConstraints", "pinnedTools", "pinnedToolsListHash", "onToolDrift", "allowMethods"] as const;
+const POLICY_KEYS = ["allowTools", "denyTools", "confirmTools", "redactKeys", "denyArgPatterns", "argConstraints", "pinnedTools", "pinnedToolsListHash", "onToolDrift", "allowMethods", "limits"] as const;
 const GLOB_KEYS = new Set(["allowTools", "denyTools", "confirmTools", "allowMethods"]);
 
 /**
@@ -114,7 +141,7 @@ export function validatePolicy(input: unknown): Policy {
   }
   for (const key of POLICY_KEYS) {
     if (key === "argConstraints" || key === "pinnedTools" ||
-        key === "pinnedToolsListHash" || key === "onToolDrift") continue;
+        key === "pinnedToolsListHash" || key === "onToolDrift" || key === "limits") continue;
     const value = obj[key];
     if (value === undefined) continue;
     if (!Array.isArray(value)) {
@@ -214,6 +241,50 @@ export function validatePolicy(input: unknown): Policy {
         }
         if (lists === 0)
           problems.push(`${at} needs at least one of allowPaths / allowDomains / allowPatterns (an empty constraint constrains nothing)`);
+      });
+    }
+  }
+  if (obj.limits !== undefined) {
+    if (!Array.isArray(obj.limits) || obj.limits.length === 0) {
+      problems.push("limits must be a non-empty array of limit objects");
+    } else {
+      const LKEYS = ["tool", "maxCalls", "windowMs", "maxSessionCalls", "maxRepeats"];
+      obj.limits.forEach((raw, i) => {
+        const at = `limits[${i}]`;
+        if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+          problems.push(`${at} must be an object, e.g. { "tool": "search_*", "maxCalls": 30, "windowMs": 60000 }`);
+          return;
+        }
+        const l = raw as Record<string, unknown>;
+        for (const k of Object.keys(l))
+          if (!LKEYS.includes(k)) problems.push(`${at} has unknown key "${k}" (known: ${LKEYS.join(", ")}) — typo?`);
+        if (l.tool !== undefined) {
+          if (typeof l.tool !== "string" || l.tool.trim() === "" || l.tool !== l.tool.trim())
+            problems.push(`${at}.tool must be a non-empty tool name/glob without surrounding whitespace`);
+          else {
+            const star = l.tool.indexOf("*");
+            if (star !== -1 && star !== l.tool.length - 1)
+              problems.push(`${at}.tool "${l.tool}": only a single trailing "*" glob is supported`);
+          }
+        }
+        const posInt = (k: string, max: number) => {
+          const v = l[k];
+          if (v === undefined) return;
+          if (typeof v !== "number" || !Number.isInteger(v) || v <= 0 || v > max)
+            problems.push(`${at}.${k} must be a positive integer <= ${max}, got ${JSON.stringify(v)}`);
+        };
+        posInt("maxCalls", 1_000_000);
+        posInt("maxSessionCalls", 10_000_000);
+        posInt("maxRepeats", 1_000_000);
+        if (l.windowMs !== undefined) {
+          if (typeof l.windowMs !== "number" || !Number.isInteger(l.windowMs) ||
+              l.windowMs < 100 || l.windowMs > 86_400_000)
+            problems.push(`${at}.windowMs must be an integer between 100 and 86400000, got ${JSON.stringify(l.windowMs)}`);
+          if (l.maxCalls === undefined)
+            problems.push(`${at}.windowMs only applies with maxCalls (a window without a cap limits nothing)`);
+        }
+        if (l.maxCalls === undefined && l.maxSessionCalls === undefined && l.maxRepeats === undefined)
+          problems.push(`${at} needs at least one of maxCalls / maxSessionCalls / maxRepeats (an empty limit limits nothing)`);
       });
     }
   }
@@ -936,4 +1007,87 @@ export function auditToTraceJsonl(
 ): string {
   const trace = auditToTrace(entries, opts);
   return [trace.header, ...trace.events].map((l) => JSON.stringify(l)).join("\n") + "\n";
+}
+
+// ------------------------------------------------------------------ limits
+
+interface LimitState {
+  limit: CallLimit;
+  /** Forward timestamps inside the sliding window (ascending). */
+  window: number[];
+  session: number;
+  /** Identical-call fingerprint -> forwarded count. Insertion-ordered;
+   *  oldest evicted past the cap so a long session cannot grow unbounded. */
+  repeats: Map<string, number>;
+}
+
+const MAX_REPEAT_FINGERPRINTS = 10_000;
+
+/**
+ * Stateful per-session budget enforcer for `policy.limits`. The proxy
+ * asks `check(call)` for every call the static policy would forward:
+ * an empty result means "forward and counted"; a non-empty result is
+ * the denial reasons and nothing was counted (a denied call must not
+ * consume the budget it was denied by, or a window could never
+ * recover). Only forwarded calls count — policy-denied and
+ * unconfirmed calls never reach the limiter.
+ */
+export class CallLimiter {
+  private readonly states: LimitState[];
+
+  constructor(policy: Policy) {
+    this.states = (policy.limits ?? []).map((limit) => ({
+      limit, window: [], session: 0, repeats: new Map(),
+    }));
+  }
+
+  get active(): boolean { return this.states.length > 0; }
+
+  /** Reasons this call exceeds a budget, or [] (and the call is counted). */
+  check(call: ToolCall, now: number = Date.now()): string[] {
+    const matching = this.states.filter(
+      ({ limit }) => limit.tool === undefined || matches(limit.tool, call.tool));
+    if (!matching.length) return [];
+    const fingerprint = matching.some(({ limit }) => limit.maxRepeats !== undefined)
+      ? createHash("sha256")
+          .update(canonicalJson({ tool: call.tool, args: call.args ?? {} }))
+          .digest("hex")
+      : undefined;
+    const reasons: string[] = [];
+    for (const st of matching) {
+      const { limit } = st;
+      const scope = limit.tool ? `tool "${call.tool}"` : "all tools";
+      if (limit.maxCalls !== undefined) {
+        const windowMs = limit.windowMs ?? 60_000;
+        while (st.window.length && st.window[0]! <= now - windowMs) st.window.shift();
+        if (st.window.length >= limit.maxCalls) {
+          const retryMs = Math.max(0, st.window[0]! + windowMs - now);
+          reasons.push(
+            `rate limit: ${scope} already forwarded ${st.window.length} call(s) in the last ` +
+            `${windowMs}ms (maxCalls ${limit.maxCalls}); retry in ~${retryMs}ms`);
+        }
+      }
+      if (limit.maxSessionCalls !== undefined && st.session >= limit.maxSessionCalls)
+        reasons.push(
+          `session budget: ${scope} already forwarded ${st.session} call(s) this session ` +
+          `(maxSessionCalls ${limit.maxSessionCalls})`);
+      if (limit.maxRepeats !== undefined && fingerprint !== undefined &&
+          (st.repeats.get(fingerprint) ?? 0) >= limit.maxRepeats)
+        reasons.push(
+          `repeat circuit breaker: identical call to "${call.tool}" with the same arguments ` +
+          `already forwarded ${st.repeats.get(fingerprint)} time(s) (maxRepeats ${limit.maxRepeats}); ` +
+          `this looks like an agent loop — change the arguments or raise the limit`);
+    }
+    if (reasons.length) return reasons;
+    for (const st of matching) {
+      if (st.limit.maxCalls !== undefined) st.window.push(now);
+      st.session++;
+      if (st.limit.maxRepeats !== undefined && fingerprint !== undefined) {
+        if (!st.repeats.has(fingerprint) && st.repeats.size >= MAX_REPEAT_FINGERPRINTS)
+          st.repeats.delete(st.repeats.keys().next().value as string);
+        st.repeats.set(fingerprint, (st.repeats.get(fingerprint) ?? 0) + 1);
+      }
+    }
+    return [];
+  }
 }

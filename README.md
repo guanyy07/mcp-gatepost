@@ -105,6 +105,8 @@ $ echo $?
 | `argConstraints` | Parameter-level allowlists (below): per-tool argument path/domain/regex constraints. |
 | `pinnedTools` / `pinnedToolsListHash` | Tool fingerprints from `mcp-gatepost fingerprint`; the proxy refuses a drifted `tools/list` (rug pull). |
 | `onToolDrift` | `"deny"` (default when pins are set) or `"warn"` for tools/list drift. |
+| `allowMethods` | Client->server method allowlist (exact / trailing `*` glob). When set, unlisted methods (`resources/read`, …) are refused and audited instead of forwarded ungated. No implicit baseline. |
+| `limits` | Call budgets / circuit breakers (below): per-tool-glob rate, session total, and identical-repeat caps. |
 
 Tool patterns are exact names or a single trailing `*` glob (`search_*`),
 matched case-sensitively. Invalid policies (typos, wrong types, bad globs,
@@ -140,7 +142,36 @@ First match wins:
 3. **`denyArgPatterns`** matches a string argument → deny
 4. **`argConstraints`** violated → deny
 5. **`confirmTools`** → confirm
-6. otherwise → allow
+6. **`limits`** exceeded → deny (`-32004`, audited as `limit-exceeded`)
+7. otherwise → allow (and counted against the budgets)
+
+### Call budgets & loop circuit breaker (`limits`)
+
+Allow/deny judges each call alone; it cannot express "the first thirty
+searches are fine, the thousandth is a runaway agent". `limits` adds
+per-session budgets, each targeting a tool glob (omit `tool` for every
+tool) with any combination of caps:
+
+```json
+"limits": [
+  { "tool": "search_*", "maxCalls": 30, "windowMs": 60000 },
+  { "tool": "send_*", "maxSessionCalls": 20 },
+  { "maxRepeats": 3 }
+]
+```
+
+- `maxCalls` + `windowMs` (default 60s): sliding-window rate limit;
+  the denial says when to retry.
+- `maxSessionCalls`: hard total for the proxy session — a cost ceiling.
+- `maxRepeats`: the same tool with identical arguments (key order
+  doesn't matter) more than N times is denied as a probable agent
+  loop; changing the arguments works immediately.
+
+Only forwarded calls count: policy-denied, unconfirmed and
+budget-denied calls consume nothing, so a window recovers on its own.
+Denials are `-32004`, audited as `override:"limit-exceeded"`; shadow
+mode forwards and audits the would-deny so you can tune caps before
+enforcing them. Library: `new CallLimiter(policy).check(call)`.
 
 ### Parameter-level constraints (`argConstraints`)
 

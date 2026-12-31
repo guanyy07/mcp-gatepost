@@ -5,6 +5,19 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [1.1.0] - Unreleased (npm publish pending Trusted Publishing setup; npm latest is 1.0.0)
 
+- Call budgets & loop circuit breaker: policy field `limits` — per
+  tool-glob (or all tools) sliding-window rate (`maxCalls`/`windowMs`),
+  session total (`maxSessionCalls`), and identical-repeat cap
+  (`maxRepeats`: same tool + same arguments, key order irrelevant —
+  the agent-stuck-in-a-loop signature). Only forwarded calls count;
+  budget denials are `-32004`, audited as `override:"limit-exceeded"`,
+  never forwarded, and consume no budget so windows recover. Shadow
+  mode forwards and audits would-denies for tuning. Strict policy
+  validation (empty limits, window without cap, bad globs rejected).
+  Library: `CallLimiter`. The proxy's three audit-and-forward paths
+  (allow / confirm-allowed / confirm-approved) are merged into one
+  gated-forward helper.
+
 - Method allowlist beyond `tools/call`: policy field `allowMethods`
   (exact names / single trailing `*` glob, e.g. `"resources/*"`). When
   set, only listed client->server methods are forwarded; anything else

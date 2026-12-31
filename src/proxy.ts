@@ -1,7 +1,7 @@
 import { spawn, type ChildProcess } from "node:child_process";
 import type { Readable, Writable } from "node:stream";
 import {
-  auditLog, describeDrift, diffToolFingerprints, ensureAuditFile, evaluateCall,
+  auditLog, CallLimiter, describeDrift, diffToolFingerprints, ensureAuditFile, evaluateCall,
   fingerprintTools, hasDrift, isMethodAllowed,
   type McpToolDef, type Policy, type ToolCall, type ToolsFingerprint, type Verdict,
 } from "./index.js";
@@ -77,6 +77,7 @@ const MAX_LINE_BYTES = 10 * 1024 * 1024;
 export const ERR_POLICY_DENIED = -32001;
 export const ERR_CONFIRM_REQUIRED = -32002;
 export const ERR_TOOL_DRIFT = -32003;
+export const ERR_LIMIT_EXCEEDED = -32004;
 
 interface JsonRpcMessage {
   jsonrpc?: unknown; id?: unknown; method?: unknown;
@@ -112,6 +113,7 @@ export function runProxy(opts: ProxyOptions): Promise<number> {
   const confirmer = opts.confirmer ?? createTtyConfirmer({ timeoutMs: confirmTimeoutMs, log });
 
   const shadow = opts.shadow === true || opts.dryRun === true;
+  const limiter = new CallLimiter(opts.policy);
   if (shadow) log("WARNING: shadow mode (--shadow/--dry-run) is on; policy is NOT enforced, would-deny calls and tool drift are only audited");
   if (confirmMode === "allow") log("WARNING: --confirm-mode allow; confirmTools will run without human confirmation");
   if (opts.auditPath) {
@@ -427,40 +429,48 @@ export function runProxy(opts: ProxyOptions): Promise<number> {
       const verdict = evaluateCall(opts.policy, call);
 
       if (shadow) {
-        audit(call, verdict);
-        if (verdict.decision !== "allow") log(`shadow: would ${verdict.decision} ${name} (${verdict.reasons.join("; ")})`);
+        // Count forwarded calls against budgets too, so shadow audit
+        // shows when enforcement would have started denying.
+        const limitReasons = verdict.decision === "deny" ? [] : limiter.check(call);
+        if (limitReasons.length) {
+          const denied: Verdict = { decision: "deny", reasons: limitReasons, redactedArgs: verdict.redactedArgs };
+          audit(call, denied, "limit-exceeded");
+          log(`shadow: would deny ${name} (${limitReasons.join("; ")})`);
+        } else {
+          audit(call, verdict);
+          if (verdict.decision !== "allow") log(`shadow: would ${verdict.decision} ${name} (${verdict.reasons.join("; ")})`);
+        }
         forward(msg);
         return;
       }
-      if (verdict.decision === "allow") {
-        if (!audit(call, verdict)) {
+      // One gated-forward path for allow / confirm-allowed /
+      // confirm-approved: budget check, fail-closed audit, forward.
+      const forwardGated = (override?: string): void => {
+        const limitReasons = limiter.check(call);
+        if (limitReasons.length) {
+          const denied: Verdict = { decision: "deny", reasons: limitReasons, redactedArgs: verdict.redactedArgs };
+          const audited = audit(call, denied, "limit-exceeded");
+          log(`denied ${name} (${limitReasons.join("; ")})`);
+          rpcError(msg, ERR_LIMIT_EXCEEDED,
+            `mcp-gatepost: tool call denied by call budget: ${limitReasons.join("; ")}`,
+            { decision: "deny", reasons: limitReasons, ...(audited ? {} : { auditFailed: true }) });
+          return;
+        }
+        if (!audit(call, verdict, override)) {
           rpcError(msg, ERR_POLICY_DENIED, "mcp-gatepost: audit log write failed; call denied (fail closed)",
             { decision: "deny", reasons: ["audit log write failed"] });
           return;
         }
         forward(msg);
-        return;
-      }
+      };
+      if (verdict.decision === "allow") { forwardGated(); return; }
       if (verdict.decision === "confirm" && confirmMode === "allow") {
-        if (!audit(call, verdict, "confirm-allowed")) {
-          rpcError(msg, ERR_POLICY_DENIED, "mcp-gatepost: audit log write failed; call denied (fail closed)",
-            { decision: "deny", reasons: ["audit log write failed"] });
-          return;
-        }
-        forward(msg);
+        forwardGated("confirm-allowed");
         return;
       }
       if (verdict.decision === "confirm" && confirmMode === "prompt") {
         const outcome = await confirmer(call, verdict);
-        if (outcome === "approved") {
-          if (!audit(call, verdict, "confirm-approved")) {
-            rpcError(msg, ERR_POLICY_DENIED, "mcp-gatepost: audit log write failed; call denied (fail closed)",
-              { decision: "deny", reasons: ["audit log write failed"] });
-            return;
-          }
-          forward(msg);
-          return;
-        }
+        if (outcome === "approved") { forwardGated("confirm-approved"); return; }
         const audited = audit(call, verdict, `confirm-${outcome}`);
         rpcError(msg, ERR_CONFIRM_REQUIRED,
           `mcp-gatepost: tool "${name}" requires human confirmation and was not approved (${outcome}). ` +
