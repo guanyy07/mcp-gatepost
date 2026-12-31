@@ -1,5 +1,10 @@
 # mcp-gatepost
 
+<p align="center"><img src="docs/assets/hero.png" alt="mcp-gatepost" width="100%"></p>
+
+<p align="center"><a href="https://guanyy07.github.io/mcp-gatepost/"><b>Website</b></a> · <a href="docs/assets/demo.gif">Demo GIF</a> · <a href="https://www.npmjs.com/package/mcp-gatepost">npm</a></p>
+
+<p align="center"><img src="docs/assets/demo.gif" alt="mcp-gatepost demo" width="100%"></p>
 **A small local checkpoint for MCP tool calls — nothing more.**
 
 MCP gives agents tools; most setups hand over every tool with no questions
@@ -23,8 +28,8 @@ Zero runtime dependencies. Node ≥ 20. TypeScript types included.
 ## Quick start
 
 ```bash
-# Not on npm yet — run straight from GitHub (Node >= 20):
-npx github:guanyy07/mcp-gatepost init                  # writes mcp-gatepost.policy.json
+# On npm (Node >= 20):
+npx mcp-gatepost init                  # writes mcp-gatepost.policy.json
 ```
 
 Then point your MCP client at gatepost instead of the server directly.
