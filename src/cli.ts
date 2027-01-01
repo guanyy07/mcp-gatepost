@@ -7,6 +7,10 @@ import {
   type McpToolDef, type Policy, type ToolCall,
 } from "./index.js";
 import { runProxy } from "./proxy.js";
+import {
+  buildAuditReport, formatAuditReport, parseAuditLogLenient,
+  renderAuditReportHtml, type AuditReportOptions,
+} from "./report.js";
 
 const VERSION = "1.1.0";
 const HELP = `mcp-gatepost ${VERSION} — local least-privilege policy + audit proxy for MCP tool calls
@@ -76,6 +80,25 @@ Usage:
       schema v2) so it can be diffed with diffTraces/diffReport. Denied
       and unapproved-confirm calls become status:"error" events; nothing
       is dropped. Output goes to stdout unless --out is given.
+
+  mcp-gatepost audit-report <audit.jsonl | -> [options]
+      Replay an audit log as a human-readable report: decision
+      timeline, per-tool/per-decision counts, deny-reason
+      distribution, overrides, response findings, hash-chain state.
+      Damaged/truncated lines are skipped and counted, never echoed.
+      Only fields already in the log are shown, re-redacted first.
+      Options:
+        --since <ISO>       only entries at/after this instant
+        --until <ISO>       only entries at/before this instant
+        --tool <name|glob>  only this tool (trailing * glob, as in policies)
+        --decision <d>      only allow | deny | confirm
+        --server <name>     only entries tagged with this --server-name
+        --limit <n>         timeline shows the most recent n matched
+                            entries (statistics still cover all matched)
+        --json              print the report as JSON instead of text
+        --html <file>       also write a self-contained HTML report
+                            (inline CSS, no scripts/external resources;
+                            file created mode 0600)
 
   mcp-gatepost --help | --version
 `;
@@ -307,6 +330,61 @@ async function main(): Promise<void> {
       console.log(`wrote ${outPath}`);
     } else {
       process.stdout.write(jsonl!);
+    }
+    return;
+  }
+
+  if (cmd === "audit-report") {
+    const [, auditPath] = args;
+    const usage = "usage: mcp-gatepost audit-report <audit.jsonl | -> " +
+      "[--since ISO] [--until ISO] [--tool name|glob] [--decision allow|deny|confirm] " +
+      "[--server name] [--limit n] [--json] [--html report.html]";
+    if (!auditPath) fail(usage);
+    const valueFlags = new Set(["--since", "--until", "--tool", "--decision", "--server", "--limit", "--html"]);
+    for (let i = 2; i < args.length; i++) {
+      if (valueFlags.has(args[i])) { i++; continue; }
+      if (args[i] === "--json") continue;
+      fail(`unknown audit-report argument "${args[i]}" (${usage})`);
+    }
+    const decision = singleFlagValue(args, "--decision");
+    if (decision !== undefined &&
+        decision !== "allow" && decision !== "deny" && decision !== "confirm")
+      fail(`--decision must be "allow", "deny" or "confirm", got "${decision}"`);
+    const limitRaw = singleFlagValue(args, "--limit");
+    const limit = limitRaw === undefined ? undefined : Number(limitRaw);
+    if (limit !== undefined && (!Number.isInteger(limit) || limit <= 0))
+      fail(`--limit must be a positive integer, got "${limitRaw}"`);
+    const opts: AuditReportOptions = {
+      since: singleFlagValue(args, "--since"),
+      until: singleFlagValue(args, "--until"),
+      tool: singleFlagValue(args, "--tool"),
+      decision: decision as AuditReportOptions["decision"],
+      server: singleFlagValue(args, "--server"),
+      limit,
+    };
+    let raw: string;
+    if (auditPath === "-") {
+      raw = readFileSync(0, "utf8");
+    } else {
+      try { raw = readFileSync(auditPath, "utf8"); }
+      catch (e) { fail(`cannot read audit log "${auditPath}": ${(e as Error).message}`); }
+    }
+    let report;
+    try { report = buildAuditReport(parseAuditLogLenient(raw!), opts); }
+    catch (e) { fail((e as Error).message); }
+    const htmlPath = singleFlagValue(args, "--html");
+    if (htmlPath) {
+      try {
+        ensureAuditFile(htmlPath); // 0600: report carries redacted args
+        writeFileSync(htmlPath, renderAuditReportHtml(report!));
+      } catch (e) { fail(`cannot write HTML report "${htmlPath}": ${(e as Error).message}`); }
+    }
+    if (args.includes("--json")) {
+      console.log(JSON.stringify(report!, null, 2));
+    } else if (htmlPath) {
+      console.log(`wrote ${htmlPath}`);
+    } else {
+      process.stdout.write(formatAuditReport(report!));
     }
     return;
   }

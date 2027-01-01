@@ -5,6 +5,27 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [1.1.0] - Unreleased (npm publish pending Trusted Publishing setup; npm latest is 1.0.0)
 
+- Audit replay / report viewer: new `audit-report` CLI command reads
+  an audit log back as a human-readable report — chronological
+  decision timeline, allow/deny/confirm counts, per-tool and
+  per-server breakdowns, deny-reason distribution, overrides,
+  response-inspection findings by rule, shadow entries, and the
+  hash-chain state (verified over the whole log, so filters cannot
+  hide a break). Filters: `--since`/`--until` (ISO 8601, inclusive),
+  `--tool` (exact or trailing-`*` glob), `--decision`, `--server`;
+  `--limit n` caps the timeline at the most recent n matched entries
+  while statistics cover all matched. `--json` prints the report as
+  JSON; `--html <file>` writes a self-contained static HTML report
+  (inline CSS, no scripts/external resources, mode `0600`, all
+  log-controlled strings escaped). Damaged/truncated lines are
+  skipped and counted by line number, never echoed and never fatal
+  (unlike `audit-verify`/`audit-trace`, which still refuse damaged
+  logs); an empty log reports zeros. Only fields already in the log
+  are shown, re-redacted before rendering, so a hand-edited log
+  carrying a raw secret cannot leak it through a report. Library:
+  `parseAuditLogLenient`, `buildAuditReport`, `formatAuditReport`,
+  `renderAuditReportHtml` (`mcp-gatepost/report` subpath export).
+
 - Webhook confirmation for GUI clients: policy field `confirmWebhook`
   (`{url, timeoutMs?, secretEnv?, includeRedactedArgs?}`) plus
   `--confirm-mode webhook` asks an operator-configured approval

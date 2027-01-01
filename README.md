@@ -516,6 +516,9 @@ mcp-gatepost proxy --policy <policy.json> [--audit audit.jsonl]
 mcp-gatepost fingerprint <tools.json | ->
 mcp-gatepost audit-verify <audit.jsonl | ->
 mcp-gatepost audit-trace <audit.jsonl | -> [--out trace.jsonl]
+mcp-gatepost audit-report <audit.jsonl | -> [--since ISO] [--until ISO]
+                   [--tool name|glob] [--decision allow|deny|confirm]
+                   [--server name] [--limit n] [--json] [--html report.html]
 ```
 
 - **`check`** evaluates one call without a server — handy for tuning a
@@ -606,6 +609,37 @@ mcp-gatepost audit-trace <audit.jsonl | -> [--out trace.jsonl]
   `servers` section.
 - **`audit-verify`** checks the audit hash chain (below); exit `1` names
   the first broken entry.
+- **`audit-report`** replays an audit log as a human-readable report —
+  the shadow-mode tuning loop and the "what did the agent try last
+  night?" view:
+
+  ```bash
+  mcp-gatepost audit-report audit.jsonl
+  mcp-gatepost audit-report audit.jsonl --decision deny --since 2027-01-01T00:00:00Z
+  mcp-gatepost audit-report audit.jsonl --tool 'write_*' --limit 50 --json
+  mcp-gatepost audit-report audit.jsonl --html report.html   # shareable, self-contained
+  ```
+
+  It prints a chronological decision timeline plus aggregates:
+  allow/deny/confirm counts, per-tool and per-server breakdowns,
+  deny-reason distribution, overrides (`confirm-approved`,
+  `limit-exceeded`, …), response-inspection findings by rule, shadow
+  entries, and the hash-chain state (checked over the whole log, so a
+  filter cannot make a broken chain look intact). Filters:
+  `--since`/`--until` (ISO 8601, inclusive), `--tool` (exact or
+  trailing-`*` glob), `--decision`, `--server`; `--limit n` caps the
+  timeline at the most recent *n* matched entries while statistics
+  still cover everything matched. `--json` emits the same report as
+  JSON; `--html <file>` additionally writes a static HTML report
+  (inline CSS, no scripts or external resources, file mode `0600`).
+  Damaged or truncated lines — a crash mid-append, a hand edit — are
+  skipped and counted with their line numbers, never echoed and
+  never fatal (an empty log reports zeros). Only fields already in
+  the log are shown, and they are re-redacted before rendering, so
+  even a hand-edited log carrying a raw secret cannot leak it through
+  a report. Library: `parseAuditLogLenient`, `buildAuditReport`,
+  `formatAuditReport`, `renderAuditReportHtml` from
+  `mcp-gatepost/report`.
 - **`--audit <file>`** appends one redacted JSON line per gated call
   (plus `tools/list` drift events): `{v, ts, tool, decision, reasons,
   args, prevHash, entryHash}` (file created mode `0600`; entries carry
@@ -646,8 +680,10 @@ const verdict = evaluateCall(policy, { tool: "read_file", args: { path: "a.ts" }
 
 `runProxy` is exported from `mcp-gatepost/proxy` (accepts an injectable
 `confirmer` for custom UIs), the terminal confirmer from
-`mcp-gatepost/confirm`, and the webhook confirmer from
-`mcp-gatepost/webhook`. Response inspection is available standalone as
+`mcp-gatepost/confirm`, the webhook confirmer from
+`mcp-gatepost/webhook`, and the audit report viewer
+(`parseAuditLogLenient` / `buildAuditReport` / `formatAuditReport` /
+`renderAuditReportHtml`) from `mcp-gatepost/report`. Response inspection is available standalone as
 `inspectToolResult(policy, tool, result)` (findings, redacted result,
 block decision; input never mutated). Multi-server policies resolve
 with `resolvePolicy(policy, serverName)` (fail-closed merge, above),
@@ -759,7 +795,7 @@ signal/EOF forwarding so servers don't orphan.
 - [x] Environment allowlist for the server child (`--env-allow`/`--env-minimal`)
 - [x] Out-of-band confirmation via webhook for GUI clients (`confirmWebhook` + `--confirm-mode webhook`)
 - [ ] OS dialog confirmation (native macOS/Windows/Linux prompts) for GUI clients
-- [ ] Audit replay / report viewer
+- [x] Audit replay / report viewer (`audit-report`, text/JSON/HTML)
 - Non-goals (won't do): OAuth/RBAC, multi-tenant gateway, HTTP/SSE
   proxying, user accounts — use a gateway/server-side auth for those
 

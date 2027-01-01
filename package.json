@@ -68,6 +68,10 @@
       "types": "./dist/src/webhook.d.ts",
       "import": "./dist/src/webhook.js"
     },
+    "./report": {
+      "types": "./dist/src/report.d.ts",
+      "import": "./dist/src/report.js"
+    },
     "./package.json": "./package.json"
   },
   "sideEffects": false,
