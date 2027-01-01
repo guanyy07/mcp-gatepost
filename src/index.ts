@@ -1471,6 +1471,247 @@ export function evaluateCall(policy: Policy, call: ToolCall): Verdict {
   return { decision: "allow", reasons, redactedArgs };
 }
 
+/** Severity of a `lintPolicy` finding. No `error` findings are defined
+ *  yet (illegal policies are rejected by validation, not linted); the
+ *  level exists so consumers can handle it when one is added. */
+export type LintSeverity = "error" | "warn" | "info";
+
+/** One static policy-lint finding. `code` is stable across releases
+ *  (safe to match in CI); `message` is human-readable and may be
+ *  reworded. `field` names the policy field (with index where
+ *  relevant, e.g. `argConstraints[1].tool`); `tool` is the tool
+ *  pattern the finding is about, when there is one. */
+export interface PolicyLintFinding {
+  severity: LintSeverity;
+  code: string;
+  message: string;
+  field?: string;
+  tool?: string;
+}
+
+export interface PolicyLintSummary {
+  error: number;
+  warn: number;
+  info: number;
+  total: number;
+}
+
+export interface PolicyLintResult {
+  findings: PolicyLintFinding[];
+  summary: PolicyLintSummary;
+}
+
+/** Do two exact/trailing-`*` patterns share at least one tool name? */
+function patternsOverlap(a: string, b: string): boolean {
+  if (a.endsWith("*") && b.endsWith("*")) {
+    const pa = a.slice(0, -1), pb = b.slice(0, -1);
+    return pa.startsWith(pb) || pb.startsWith(pa);
+  }
+  if (a.endsWith("*")) return b.startsWith(a.slice(0, -1));
+  if (b.endsWith("*")) return a.startsWith(b.slice(0, -1));
+  return a === b;
+}
+
+/**
+ * Can some tool matched by `target` survive the deny list and (when
+ * set) the allowlist — i.e. reach the argConstraints/confirm/limits
+ * steps? Exact, not heuristic: a glob intersection is an infinite set
+ * of names, and a finite deny list can only cover all of it with a
+ * single glob whose prefix is a prefix of the intersection (exact
+ * names and narrower globs always leave other names reachable), so
+ * partial overlaps are correctly treated as still reachable.
+ */
+function patternReachable(
+  target: string, allow: string[] | undefined, deny: string[],
+): boolean {
+  if (!target.endsWith("*"))
+    return (allow === undefined || anyMatch(allow, target)) &&
+      !anyMatch(deny, target);
+  const prefix = target.slice(0, -1);
+  const coveredByDenyGlob = (p: string) =>
+    deny.some((d) => d.endsWith("*") && p.startsWith(d.slice(0, -1)));
+  if (allow === undefined) return !coveredByDenyGlob(prefix);
+  for (const a of allow) {
+    if (!a.endsWith("*")) {
+      if (a.startsWith(prefix) && !anyMatch(deny, a)) return true;
+    } else {
+      const q = a.slice(0, -1);
+      if (prefix.startsWith(q) || q.startsWith(prefix)) {
+        const intersection = prefix.length >= q.length ? prefix : q;
+        if (!coveredByDenyGlob(intersection)) return true;
+      }
+    }
+  }
+  return false;
+}
+
+/**
+ * Statically lint a policy for configurations that are legal but
+ * dangerous or self-contradictory — the mistakes validation cannot
+ * reject because the policy means exactly what it says, just not what
+ * the operator probably intended. Read-only: no server is started and
+ * no network request is made. The policy is validated first (an
+ * illegal policy throws `PolicyError`, exactly as at proxy startup),
+ * and an unresolved multi-server policy is refused — resolve it with
+ * `resolvePolicy(policy, serverName)` and lint the effective policy.
+ *
+ * Findings follow the engine's decision order (deny → allowlist →
+ * denyArgPatterns → argConstraints → confirm → limits). Only *fully*
+ * shadowed or *fully* unreachable entries are reported: a partial
+ * overlap (allow `read_*`, deny `read_secret`) is a deliberate
+ * carve-out, not a contradiction, so lint stays quiet rather than
+ * training operators to ignore it. Codes are stable; see the README
+ * lint section for the full list.
+ */
+export function lintPolicy(policy: Policy): PolicyLintResult {
+  const p = validatePolicy(policy);
+  assertResolvedPolicy(p);
+  const findings: PolicyLintFinding[] = [];
+  const add = (f: PolicyLintFinding) => findings.push(f);
+  const allow = p.allowTools;
+  const deny = p.denyTools ?? [];
+  const confirm = p.confirmTools ?? [];
+
+  if (Object.values(p).every((v) => v === undefined))
+    add({ severity: "warn", code: "empty-policy", field: "policy",
+      message: "policy is empty ({}): it is equivalent to allow-all — " +
+        "every tool runs, with no confirmation, argument checks, or " +
+        "response inspection. Add an allowTools allowlist to start." });
+  if (allow === undefined)
+    add({ severity: "warn", code: "no-allowlist", field: "allowTools",
+      message: "allowTools is not set: every tool that is not explicitly " +
+        "denied is allowed by default, including tools the server adds " +
+        "later. Set allowTools to the tools this server should expose " +
+        "(least privilege)." });
+  for (const entry of allow ?? []) {
+    if (!entry.endsWith("*")) continue;
+    const prefix = entry.slice(0, -1);
+    if (prefix.length >= 3) continue;
+    add({ severity: "warn", code: "broad-allow-pattern",
+      field: "allowTools", tool: entry,
+      message: prefix === ""
+        ? `allowTools entry "*" allows every tool, including ones added ` +
+          `later; list the tools (or narrow prefixes like "read_*") instead`
+        : `allowTools entry "${entry}" allows every tool starting with ` +
+          `"${prefix}", which is likely broader than intended; use a ` +
+          `longer prefix (e.g. "read_*") or exact tool names` });
+  }
+  for (const entry of allow ?? []) {
+    const covering = deny.find((d) => patternCovers(d, entry));
+    if (covering !== undefined)
+      add({ severity: "warn", code: "allow-entry-denied",
+        field: "allowTools", tool: entry,
+        message: `allowTools entry "${entry}" is fully covered by ` +
+          `denyTools "${covering}": deny is checked first, so this ` +
+          `allowlist entry never allows anything — remove one of them` });
+  }
+  for (const entry of confirm) {
+    const covering = deny.find((d) => patternCovers(d, entry));
+    if (covering !== undefined)
+      add({ severity: "warn", code: "confirm-entry-denied",
+        field: "confirmTools", tool: entry,
+        message: `confirmTools entry "${entry}" is fully covered by ` +
+          `denyTools "${covering}": deny is checked first, so ` +
+          `confirmation for it can never be reached — remove one of them` });
+    if (allow !== undefined && !allow.some((a) => patternsOverlap(a, entry)))
+      add({ severity: "warn", code: "confirm-not-allowlisted",
+        field: "confirmTools", tool: entry,
+        message: `confirmTools entry "${entry}" matches no allowTools ` +
+          `entry: the allowlist is checked before confirmation, so ` +
+          `these calls are denied outright and confirmation is never ` +
+          `reached — add it to allowTools if it should run after approval` });
+  }
+  const unreachable = (
+    code: string, field: string, tool: string | undefined, what: string,
+  ): void => {
+    const target = tool ?? "*";
+    if (patternReachable(target, allow, deny)) return;
+    const reason = deny.some((d) => patternCovers(d, target))
+      ? "every tool it targets is denied by denyTools (deny is checked first)"
+      : allow !== undefined && !allow.some((a) => patternsOverlap(a, target))
+        ? "no tool it targets is on allowTools (the allowlist is checked first)"
+        : "the only allowlisted tools it targets are denied by denyTools";
+    add({ severity: "warn", code,
+      field: tool === undefined ? field : `${field}.tool`, tool,
+      message: `${what} can never trigger: ${reason}` });
+  };
+  (p.argConstraints ?? []).forEach((c, i) =>
+    unreachable("unreachable-arg-constraint", `argConstraints[${i}]`, c.tool,
+      `argConstraints[${i}]${c.tool ? ` (tool "${c.tool}")` : " (every tool)"} ` +
+      `on argument "${c.arg}"`));
+  (p.limits ?? []).forEach((l, i) =>
+    unreachable("unreachable-limit", `limits[${i}]`, l.tool,
+      `limits[${i}]${l.tool ? ` (tool "${l.tool}")` : " (every tool)"}`));
+  if (p.onToolDrift === "warn" &&
+      ((p.pinnedTools && Object.keys(p.pinnedTools).length > 0) ||
+       p.pinnedToolsListHash !== undefined))
+    add({ severity: "warn", code: "tool-drift-warn", field: "onToolDrift",
+      message: `onToolDrift is "warn" while tool fingerprints are ` +
+        `pinned: a drifted (possibly rug-pulled) tools/list is only ` +
+        `logged and audited, then forwarded. Use "deny" (the default ` +
+        `when pins are set) to refuse drift, unless this server's list ` +
+        `is legitimately too large or volatile to pin.` });
+  const ri = p.responseInspection;
+  if (ri === undefined || ri === false) {
+    add({ severity: "info", code: "response-inspection-off",
+      field: "responseInspection",
+      message: ri === undefined
+        ? "responseInspection is not set: tool output is forwarded " +
+          "untouched, so an allowed tool can return leaked credentials " +
+          "to the model. Set \"responseInspection\": true to redact " +
+          "known secret shapes in results."
+        : "responseInspection is false: tool output is forwarded " +
+          "untouched, so an allowed tool can return leaked credentials " +
+          "to the model." });
+  } else if (ri !== true) {
+    const actions = [ri.action ?? "redact",
+      ...(ri.tools ?? []).map((r) => r.action ?? ri.action ?? "redact")];
+    if (!actions.some((a) => a === "redact" || a === "block"))
+      add({ severity: "info",
+        code: actions.some((a) => a === "audit")
+          ? "response-inspection-audit-only" : "response-inspection-off",
+        field: "responseInspection",
+        message: actions.some((a) => a === "audit")
+          ? "responseInspection only audits: findings are recorded but " +
+            "tool output is forwarded unchanged, secrets included. Use " +
+            "\"redact\" or \"block\" to keep leaked credentials from the model."
+          : "responseInspection action is \"off\" for every tool: tool " +
+            "output is forwarded untouched, so an allowed tool can " +
+            "return leaked credentials to the model." });
+  }
+  if (p.confirmWebhook && confirm.length === 0)
+    add({ severity: "warn", code: "confirm-webhook-unused",
+      field: "confirmWebhook",
+      message: "confirmWebhook is set but confirmTools is empty: no call " +
+        "will ever ask the webhook for approval. Add the tools that " +
+        "need confirmation, or remove the webhook." });
+  if (p.confirmWebhook && new URL(p.confirmWebhook.url).protocol === "http:")
+    // Never echo the URL: its path/query can themselves be a credential.
+    add({ severity: "info", code: "confirm-webhook-http",
+      field: "confirmWebhook.url",
+      message: "confirmWebhook uses plain http (loopback only, per " +
+        "validation): approval requests and responses travel " +
+        "unencrypted on this machine. That is fine for a trusted local " +
+        "approval service; anything beyond loopback must use https." });
+  if (p.allowMethods !== undefined && !anyMatch(p.allowMethods, "tools/call"))
+    add({ severity: "warn", code: "allow-methods-excludes-tools-call",
+      field: "allowMethods",
+      message: "allowMethods does not include \"tools/call\": the proxy " +
+        "will refuse every tool call before the tool policy applies. " +
+        "Add \"tools/call\" if tools should run at all." });
+
+  const seen = new Set<string>();
+  const deduped = findings.filter((f) => {
+    const key = JSON.stringify([f.severity, f.code, f.field, f.tool, f.message]);
+    if (seen.has(key)) return false;
+    seen.add(key);
+    return true;
+  });
+  const summary: PolicyLintSummary = { error: 0, warn: 0, info: 0, total: deduped.length };
+  for (const f of deduped) summary[f.severity]++;
+  return { findings: deduped, summary };
+}
+
 /** Audit-safe detail about one confirmation attempt. `detail` is a
  *  fixed code (e.g. "invalid-response", "network-error",
  *  "missing-secret", "dialog-unavailable"), never free text from the

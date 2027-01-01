@@ -5,6 +5,33 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [1.1.0] - Unreleased (npm publish pending Trusted Publishing setup; npm latest is 1.0.0)
 
+- Policy lint: new `lint` CLI command (`mcp-gatepost lint
+  <policy.json> [--server-name <name>] [--json] [--strict]`) statically
+  checks a policy for legal-but-dangerous or self-contradictory
+  settings that validation cannot reject — empty policy (allow-all),
+  missing `allowTools`, broad allow globs (`*`, prefixes under 3
+  chars), allow/confirm entries fully shadowed by `denyTools`,
+  confirm entries outside the allowlist, `argConstraints`/`limits`
+  that can never trigger because their tools are denied or not
+  allowlisted, `onToolDrift: "warn"` with pins set, an unused
+  `confirmWebhook`, `allowMethods` without `tools/call`, plus info
+  findings for response inspection off/audit-only and a plain-http
+  (loopback) confirm webhook (whose URL is never echoed). Judged
+  against the engine's decision order with exact glob semantics:
+  only fully shadowed/unreachable entries warn, so deliberate
+  carve-outs (allow `read_*`, deny `read_secret`) stay quiet.
+  Read-only — no server started, no network request — and loaded
+  through the same path as `check`, so a missing file, bad JSON,
+  duplicate keys, an illegal policy, or an unselected/unknown
+  `--server-name` exits 2; a multi-server policy lints the merged
+  effective policy. Exit 0 for no findings/info only (warnings too by
+  default), 1 for error findings or warnings under `--strict` (for
+  CI); `--json` prints `{findings, summary}` with stable finding
+  codes. Library: `lintPolicy(policy)` (plus `PolicyLintFinding` /
+  `PolicyLintResult` / `LintSeverity` types), throwing `PolicyError`
+  for illegal or unresolved policies like the other entry points.
+  `check`/`proxy` behaviour is unchanged.
+
 - OS dialog confirmation for GUI clients: `--confirm-mode os-dialog`
   pops a native dialog on the local desktop when a call hits
   `confirmTools` — macOS `osascript` dialog, Linux `zenity`/`kdialog`

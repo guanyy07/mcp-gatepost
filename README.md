@@ -569,6 +569,7 @@ is the point.
 mcp-gatepost init [path] [--force]
 mcp-gatepost check <policy.json> <call.json | -> [--audit audit.jsonl]
                    [--server-name <name>]
+mcp-gatepost lint <policy.json> [--server-name <name>] [--json] [--strict]
 mcp-gatepost proxy --policy <policy.json> [--audit audit.jsonl]
                    [--shadow] [--confirm-mode deny|prompt|webhook|os-dialog|allow]
                    [--confirm-timeout <seconds>]
@@ -587,6 +588,68 @@ mcp-gatepost audit-report <audit.jsonl | -> [--since ISO] [--until ISO]
   policy. `call.json` is `{"tool":"read_file","args":{"path":"src/a.ts"}}`;
   use `-` to read it from stdin. Exit codes: `0` allow, `1` deny,
   `3` confirm, `2` usage/policy error. See `examples/call.*.json`.
+
+#### Policy lint (`lint`)
+
+Validation rejects policies gatepost cannot understand; `lint` catches
+the ones it understands all too well — legal but dangerous or
+self-contradictory settings, judged against the decision order above
+(deny → allowlist → argument patterns → `argConstraints` → confirm →
+`limits`). It is read-only: no server is started and no network request
+is made, so it is safe to run anywhere, including CI.
+
+```bash
+$ mcp-gatepost lint policy.json
+policy lint: 2 warnings, 1 info
+warn [confirm-not-allowlisted] confirmTools: confirmTools entry "write_file" matches no allowTools entry: the allowlist is checked before confirmation, so these calls are denied outright and confirmation is never reached — add it to allowTools if it should run after approval
+warn [unreachable-arg-constraint] argConstraints[0].tool: argConstraints[0] (tool "delete_file") on argument "path" can never trigger: no tool it targets is on allowTools (the allowlist is checked first)
+info [response-inspection-off] responseInspection: responseInspection is not set: tool output is forwarded untouched, so an allowed tool can return leaked credentials to the model. Set "responseInspection": true to redact known secret shapes in results.
+```
+
+Exit codes: `0` when there are no findings or only `info` findings
+(warnings too, by default), `1` for `error` findings or — with
+`--strict` — any warning, `2` for usage/policy errors (missing file,
+bad JSON, duplicate keys, illegal policy: the same loading path as
+`check`). Put `--strict` in CI to keep new warnings out:
+
+```bash
+mcp-gatepost lint policy.json --strict   # fail the build on warnings
+mcp-gatepost lint policy.json --json     # {"findings":[...],"summary":{...}}
+```
+
+A multi-server policy requires `--server-name <name>` and lints the
+merged effective policy for that server (the shared defaults alone are
+never linted silently; an unknown name, or a name for a flat policy,
+exits `2` — same as `check`/`proxy`).
+
+Findings carry a stable `code`, a `severity`, the `field` involved, and
+the tool pattern where relevant. Only *fully* shadowed or *fully*
+unreachable entries are reported — a partial overlap such as allow
+`read_*` with deny `read_secret` is a deliberate carve-out and stays
+quiet, and glob semantics match the engine exactly (confirm
+`write_file` under allow `write_*` is fine).
+
+| Code | Severity | Meaning |
+|---|---|---|
+| `empty-policy` | warn | `{}` — equivalent to allow-all. |
+| `no-allowlist` | warn | No `allowTools`: everything not denied is allowed, including future tools. |
+| `broad-allow-pattern` | warn | `allowTools` contains `*` or a glob with a prefix shorter than 3 chars. |
+| `allow-entry-denied` | warn | An `allowTools` entry is fully covered by `denyTools` and never allows anything. |
+| `confirm-entry-denied` | warn | A `confirmTools` entry is fully covered by `denyTools`; confirmation is unreachable. |
+| `confirm-not-allowlisted` | warn | A `confirmTools` entry matches no `allowTools` entry; calls are denied before confirmation. |
+| `unreachable-arg-constraint` | warn | An `argConstraints` rule targets only denied / non-allowlisted tools and can never trigger. |
+| `unreachable-limit` | warn | A `limits` rule targets only denied / non-allowlisted tools and can never trigger. |
+| `tool-drift-warn` | warn | `onToolDrift: "warn"` with pins set: drift is logged, then forwarded. |
+| `confirm-webhook-unused` | warn | `confirmWebhook` set but `confirmTools` is empty; it can never fire. |
+| `allow-methods-excludes-tools-call` | warn | `allowMethods` omits `tools/call`; every call is refused before the tool policy. |
+| `response-inspection-off` | info | Response inspection unset/off: tool output is forwarded untouched. |
+| `response-inspection-audit-only` | info | Response inspection only audits: findings recorded, output unchanged. |
+| `confirm-webhook-http` | info | `confirmWebhook` uses plain http (loopback only): unencrypted on this machine. The URL itself is never echoed. |
+
+Library: `lintPolicy(policy)` returns `{ findings, summary }` and
+throws `PolicyError` for an illegal or unresolved multi-server policy,
+exactly like the other entry points.
+
 - **`proxy`** enforces live. Denied calls never reach the server; the
   client gets a JSON-RPC error (`-32001`, with `data.decision`/`reasons`).
   Denied notifications (no `id`) are dropped and audited, per JSON-RPC.
@@ -671,8 +734,9 @@ mcp-gatepost audit-report <audit.jsonl | -> [--since ISO] [--until ISO]
   the policy/pins, then drop the flag to enforce. Shadow is **not**
   protection.
 - **`--server-name <name>`** selects a section from a multi-server
-  policy (`servers`, above) for `proxy` and `check`; required when the
-  policy has sections, and audit entries are tagged with the name.
+  policy (`servers`, above) for `proxy`, `check` and `lint`; required
+  when the policy has sections, and audit entries are tagged with the
+  name.
 - **`fingerprint`** prints the `pinnedTools`/`pinnedToolsListHash` values
   for a `tools/list` result (see Rug-pull detection above). It takes no
   policy file: paste the pins at the top level, or into that server's
@@ -760,8 +824,9 @@ from `mcp-gatepost/os-dialog`, and the audit report viewer
 `inspectToolResult(policy, tool, result)` (findings, redacted result,
 block decision; input never mutated). Multi-server policies resolve
 with `resolvePolicy(policy, serverName)` (fail-closed merge, above),
-and `parsePolicyJson(text)` parses a policy file rejecting duplicate
-keys.
+`parsePolicyJson(text)` parses a policy file rejecting duplicate
+keys, and `lintPolicy(policy)` statically lints a resolved policy
+(findings + summary, above).
 
 ## Demo (reproducible)
 

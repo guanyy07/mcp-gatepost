@@ -2,9 +2,9 @@
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import {
   auditLog, auditToTraceJsonl, ensureAuditFile, evaluateCall, fingerprintTools,
-  parseAuditLog, parsePolicyJson, resolvePolicy, validatePolicy, verifyAuditChain,
-  PolicyError, EXAMPLE_POLICY,
-  type McpToolDef, type Policy, type ToolCall,
+  lintPolicy, parseAuditLog, parsePolicyJson, resolvePolicy, validatePolicy,
+  verifyAuditChain, PolicyError, EXAMPLE_POLICY,
+  type McpToolDef, type Policy, type PolicyLintResult, type ToolCall,
 } from "./index.js";
 import { runProxy } from "./proxy.js";
 import {
@@ -24,6 +24,17 @@ Usage:
       Evaluate one call: {"tool":"read_file","args":{"path":"src/a.ts"}}
       Use "-" to read the call JSON from stdin.
       Exit codes: 0 allow, 1 deny, 3 confirm, 2 usage/policy error.
+
+  mcp-gatepost lint <policy.json> [--server-name <name>] [--json] [--strict]
+      Statically lint a policy for legal-but-dangerous or contradictory
+      settings (no allowlist, allow/confirm entries shadowed by deny,
+      unreachable argConstraints/limits, drift only warned about,
+      response inspection off/audit-only, ...). Read-only: no server
+      is started, no network request is made. A multi-server policy
+      requires --server-name and lints the merged effective policy.
+      Exit codes: 0 no findings / info only (warnings too, unless
+      --strict), 1 error findings or warnings under --strict (use in
+      CI), 2 usage/policy error.
 
   mcp-gatepost proxy --policy <policy.json> [options] -- <server command...>
       Sit between an MCP client (stdio) and a server command, enforcing
@@ -136,6 +147,22 @@ function loadPolicy(path: string, serverName?: string): Policy {
   }
 }
 
+/** Plain-text lint report (no colour, so it pipes and logs cleanly). */
+function formatLintResult(result: PolicyLintResult): string {
+  const { summary } = result;
+  if (summary.total === 0) return "policy lint: no findings\n";
+  const count = (n: number, word: string) => `${n} ${word}${n === 1 ? "" : "s"}`;
+  const parts = [
+    summary.error ? count(summary.error, "error") : "",
+    summary.warn ? count(summary.warn, "warning") : "",
+    summary.info ? `${summary.info} info` : "",
+  ].filter(Boolean);
+  const lines = [`policy lint: ${parts.join(", ")}`];
+  for (const f of result.findings)
+    lines.push(`${f.severity} [${f.code}]${f.field ? ` ${f.field}:` : ""} ${f.message}`);
+  return lines.join("\n") + "\n";
+}
+
 /** flagValue, but a repeated flag is an error instead of first-wins. */
 function singleFlagValue(args: string[], flag: string): string | undefined {
   if (args.filter((a) => a === flag).length > 1)
@@ -210,6 +237,31 @@ async function main(): Promise<void> {
     }
     console.log(JSON.stringify(verdict, null, 2));
     process.exit(verdict.decision === "deny" ? 1 : verdict.decision === "confirm" ? 3 : 0);
+  }
+
+  if (cmd === "lint") {
+    const usage = "usage: mcp-gatepost lint <policy.json> [--server-name <name>] [--json] [--strict]";
+    const [, policyPath] = args;
+    if (!policyPath || policyPath.startsWith("--")) fail(usage);
+    // Strict: a typo'd flag must not be silently ignored.
+    for (let i = 2; i < args.length; i++) {
+      if (args[i] === "--server-name") { i++; continue; }
+      if (args[i] === "--json" || args[i] === "--strict") continue;
+      fail(`unknown lint argument "${args[i]}" (${usage})`);
+    }
+    const serverName = singleFlagValue(args, "--server-name");
+    // Same loading path as check: missing file, bad JSON, duplicate
+    // keys, an illegal policy, or an unselected/unknown server all
+    // fail with exit 2 before any linting happens.
+    const policy = loadPolicy(policyPath, serverName);
+    const result = lintPolicy(policy);
+    if (args.includes("--json")) {
+      console.log(JSON.stringify(result, null, 2));
+    } else {
+      process.stdout.write(formatLintResult(result));
+    }
+    const { summary } = result;
+    process.exit(summary.error > 0 || (args.includes("--strict") && summary.warn > 0) ? 1 : 0);
   }
 
   if (cmd === "proxy") {
