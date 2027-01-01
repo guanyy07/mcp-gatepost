@@ -1,0 +1,33 @@
+{
+  "allowTools": [
+    "read_*",
+    "list_*",
+    "search_*",
+    "get_*",
+    "directory_tree",
+    "write_file",
+    "edit_file",
+    "send_*"
+  ],
+  "denyTools": [
+    "exec_*",
+    "delete_*"
+  ],
+  "confirmTools": [
+    "write_file",
+    "edit_file",
+    "send_*"
+  ],
+  "denyArgPatterns": [
+    "\\.env(?!\\.(example|sample|template|dist)($|[/\\\\\\s\"']))",
+    "id_(rsa|ed25519|ecdsa)(?!\\.pub($|[/\\\\\\s\"']))",
+    "\\.ssh[/\\\\]",
+    "(^|[/\\\\._-])credentials($|[./\\\\])"
+  ],
+  "confirmWebhook": {
+    "url": "http://127.0.0.1:8765/confirm",
+    "timeoutMs": 60000,
+    "secretEnv": "GATEPOST_WEBHOOK_SECRET",
+    "includeRedactedArgs": true
+  }
+}

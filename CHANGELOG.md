@@ -5,6 +5,36 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [1.1.0] - Unreleased (npm publish pending Trusted Publishing setup; npm latest is 1.0.0)
 
+- Webhook confirmation for GUI clients: policy field `confirmWebhook`
+  (`{url, timeoutMs?, secretEnv?, includeRedactedArgs?}`) plus
+  `--confirm-mode webhook` asks an operator-configured approval
+  endpoint out of band when a call hits `confirmTools` — the path for
+  clients with no controlling terminal, where confirm tools were
+  previously just refused. Only a 2xx `application/json` response of
+  exactly `{"approved":true}` forwards the call; rejection, timeout,
+  non-2xx, redirects (never followed), malformed/oversized bodies,
+  extra/duplicate keys, and network/TLS errors all deny (fail
+  closed). The request body is minimal by default — tool, reasons,
+  server name, request id, and an argument key/type/length summary; raw argument values are never
+  sent, and redacted arguments only with explicit
+  `includeRedactedArgs: true`. Optional HMAC-SHA256 signing via
+  `secretEnv` (secret read from gatepost's environment per request,
+  never in the policy/request/audit; missing secret denies unsent).
+  URL guardrails: http/https only, no embedded credentials or
+  fragments, plain http only to loopback (remote approval responses
+  must be https); the URL comes only from the local policy, never
+  from the server or tool arguments. `--confirm-mode webhook`
+  without `confirmWebhook` refuses to start; a configured webhook in
+  other modes is announced unused; shadow mode sends no approval
+  requests. Audit entries keep the `confirm-*` overrides and gain a
+  `confirm: {channel:"webhook", outcome, requestId, status?,
+  latencyMs, detail?}` field in the hash chain (never the URL or
+  secret; carried into `audit-trace`). Per-server: set at the top
+  level or in a section, never both. Library:
+  `createWebhookConfirmer` (`mcp-gatepost/webhook` subpath export),
+  `confirmWebhookUrlProblem`. Example: `examples/policy.webhook.json`.
+  OS-dialog confirmation remains on the roadmap.
+
 - Per-server policies: one policy file can govern several servers via
   top-level `servers: { "<name>": { ...policy fields } }` sections;
   each proxy process selects its section with `--server-name <name>`

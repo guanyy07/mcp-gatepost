@@ -86,6 +86,19 @@ export interface Policy {
    */
   responseInspection?: boolean | ResponseInspection;
   /**
+   * Out-of-band confirmation webhook for GUI clients with no controlling
+   * terminal (proxy only, `--confirm-mode webhook`). When a call lands
+   * on `confirmTools`, the proxy POSTs a minimal approval request to
+   * this operator-configured URL and forwards the call only on an
+   * explicit `{"approved":true}` response; rejection, timeout, a
+   * non-2xx status, a redirect, or a malformed response all deny
+   * (fail closed). The URL comes only from this local policy file —
+   * never from the MCP server or tool arguments — and is validated
+   * strictly (http/https only, no embedded credentials, plain http
+   * only to loopback). See `ConfirmWebhook`.
+   */
+  confirmWebhook?: ConfirmWebhook;
+  /**
    * Per-server policy sections, for proxying several servers from one
    * policy file (one gatepost process per server, each started with
    * `--server-name <name>` / `resolvePolicy(policy, name)`). The top
@@ -101,6 +114,37 @@ export interface Policy {
 
 /** One `servers.<name>` section: every policy field except `servers`. */
 export type ServerPolicy = Omit<Policy, "servers">;
+
+/**
+ * Webhook confirmation endpoint (see `Policy.confirmWebhook`). The
+ * request body carries the tool name, the confirm reasons, and a
+ * per-argument type/length summary of the *redacted* arguments —
+ * never raw argument values. `includeRedactedArgs` opts in to sending
+ * the redacted arguments themselves (what the terminal prompt shows);
+ * redaction removes known secret shapes and sensitive keys, but file
+ * contents, message bodies and paths still travel, so only enable it
+ * for an endpoint you trust with that content (typically a local
+ * approval service). With `secretEnv`, requests are HMAC-SHA256
+ * signed with the named environment variable's value; the secret
+ * itself never appears in the policy file, the request, or the audit
+ * log, and a missing/empty variable denies instead of sending
+ * unsigned. The URL is never written to the audit log either: its
+ * path/query can themselves be a credential (hosted webhook URLs).
+ */
+export interface ConfirmWebhook {
+  /** Approval endpoint. https anywhere; http only to loopback
+   *  (localhost / 127.0.0.0/8 / ::1) — a plain-http approval response
+   *  from the network could be forged by anyone on the path. No
+   *  embedded credentials, no fragment. Redirects are not followed. */
+  url: string;
+  /** Milliseconds to wait for the decision (100..600000). Default
+   *  30000; `--confirm-timeout` overrides when given explicitly. */
+  timeoutMs?: number;
+  /** Environment variable holding the HMAC signing secret. */
+  secretEnv?: string;
+  /** Send redacted arguments in the request body. Default false. */
+  includeRedactedArgs?: boolean;
+}
 
 /** What to do when response inspection finds something. */
 export type ResponseAction =
@@ -212,7 +256,58 @@ export class PolicyError extends Error {
   }
 }
 
-const POLICY_KEYS = ["allowTools", "denyTools", "confirmTools", "redactKeys", "denyArgPatterns", "argConstraints", "pinnedTools", "pinnedToolsListHash", "onToolDrift", "allowMethods", "limits", "responseInspection"] as const;
+const POLICY_KEYS = ["allowTools", "denyTools", "confirmTools", "redactKeys", "denyArgPatterns", "argConstraints", "pinnedTools", "pinnedToolsListHash", "onToolDrift", "allowMethods", "limits", "responseInspection", "confirmWebhook"] as const;
+
+/**
+ * Why a confirmWebhook URL is unusable, or null when it is fine. The
+ * URL is operator-configured in the local policy — the agent and the
+ * MCP server cannot influence it — so this is not an SSRF allowlist;
+ * it is guardrails against configurations that would silently weaken
+ * the approval channel:
+ * - http/https only, no embedded credentials (they would leak into
+ *   logs and are a classic host-spoofing shape), no fragment (never
+ *   sent; its presence means the operator pasted something else);
+ * - plain http only to loopback: a local approval service is the
+ *   primary GUI-client use case, but an http approval *response* from
+ *   the network can be forged by anyone on the path, so remote
+ *   endpoints must be https. Loopback names/IPs are matched
+ *   syntactically (no DNS), so a public name that resolves locally
+ *   still needs https;
+ * - no whitespace/control/backslash tricks the URL parser would
+ *   silently normalize away, and a length cap.
+ * Private/LAN https endpoints and localhost are allowed on purpose:
+ * gatepost POSTs exactly where the operator pointed it (redirects
+ * are not followed, and only a strict `{"approved":true}` approves),
+ * so do not point it at an internal service that treats any POST as
+ * an action.
+ */
+export function confirmWebhookUrlProblem(url: unknown): string | null {
+  if (typeof url !== "string" || url.length === 0 || url.length > 2048)
+    return "must be a non-empty URL string of at most 2048 characters";
+  if (/[\s\\\u0000-\u001f\u007f]/.test(url))
+    return "must not contain whitespace, control characters, or backslashes";
+  let parsed: URL;
+  try { parsed = new URL(url); }
+  catch { return "is not a valid URL"; }
+  if (parsed.protocol !== "https:" && parsed.protocol !== "http:")
+    return `must use http or https, got "${parsed.protocol.replace(/:$/, "")}"`;
+  if (parsed.username || parsed.password)
+    return "must not embed credentials (user:pass@host); use secretEnv HMAC signing instead";
+  if (parsed.hash)
+    return "must not contain a #fragment (fragments are never sent to the server)";
+  const host = parsed.hostname.toLowerCase().replace(/\.$/, "");
+  if (!host) return "must name a host";
+  if (host === "0.0.0.0" || host === "[::]" || host === "::")
+    return "must not use the unspecified address (0.0.0.0 / ::); name the approval service explicitly";
+  if (parsed.protocol === "http:") {
+    const loopback = host === "localhost" || host.endsWith(".localhost") ||
+      host === "[::1]" || /^127\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(host);
+    if (!loopback)
+      return "plain http is only allowed to loopback (localhost / 127.0.0.0/8 / ::1): " +
+        "an http approval response from the network could be forged on the path — use https";
+  }
+  return null;
+}
 const GLOB_KEYS = new Set(["allowTools", "denyTools", "confirmTools", "allowMethods"]);
 
 /**
@@ -235,7 +330,7 @@ function validateFlatPolicy(input: unknown, allowServersKey = false): Policy {
   for (const key of POLICY_KEYS) {
     if (key === "argConstraints" || key === "pinnedTools" ||
         key === "pinnedToolsListHash" || key === "onToolDrift" || key === "limits" ||
-        key === "responseInspection") continue;
+        key === "responseInspection" || key === "confirmWebhook") continue;
     const value = obj[key];
     if (value === undefined) continue;
     if (!Array.isArray(value)) {
@@ -487,6 +582,29 @@ function validateFlatPolicy(input: unknown, allowServersKey = false): Policy {
         problems.push("responseInspection disables the built-in patterns and sets no custom patterns or maxTextChars, so it would inspect nothing");
     }
   }
+  if (obj.confirmWebhook !== undefined) {
+    const wh = obj.confirmWebhook;
+    if (!wh || typeof wh !== "object" || Array.isArray(wh)) {
+      problems.push(`confirmWebhook must be an object like { "url": "https://approvals.example.com/confirm" }`);
+    } else {
+      const WKEYS = ["url", "timeoutMs", "secretEnv", "includeRedactedArgs"];
+      const w = wh as Record<string, unknown>;
+      for (const k of Object.keys(w))
+        if (!WKEYS.includes(k))
+          problems.push(`confirmWebhook has unknown key "${k}" (known: ${WKEYS.join(", ")}) — typo?`);
+      const urlProblem = confirmWebhookUrlProblem(w.url);
+      if (urlProblem) problems.push(`confirmWebhook.url ${urlProblem}`);
+      if (w.timeoutMs !== undefined &&
+          (typeof w.timeoutMs !== "number" || !Number.isInteger(w.timeoutMs) ||
+           w.timeoutMs < 100 || w.timeoutMs > 600_000))
+        problems.push(`confirmWebhook.timeoutMs must be an integer between 100 and 600000, got ${JSON.stringify(w.timeoutMs)}`);
+      if (w.secretEnv !== undefined &&
+          (typeof w.secretEnv !== "string" || !/^[A-Za-z_][A-Za-z0-9_]*$/.test(w.secretEnv)))
+        problems.push(`confirmWebhook.secretEnv must be an environment variable name like "GATEPOST_WEBHOOK_SECRET" (the secret itself never goes in the policy file)`);
+      if (w.includeRedactedArgs !== undefined && typeof w.includeRedactedArgs !== "boolean")
+        problems.push("confirmWebhook.includeRedactedArgs must be true or false");
+    }
+  }
   if (problems.length) throw new PolicyError(problems);
   return obj as Policy;
 }
@@ -555,7 +673,9 @@ const isStringArray = (v: unknown): v is string[] =>
  * - `pinnedTools` for the same tool and `pinnedToolsListHash` must
  *   not disagree between top level and section;
  * - `responseInspection` may be set at the top level or per-server,
- *   not both (merging could silently drop per-tool rules/patterns).
+ *   not both (merging could silently drop per-tool rules/patterns);
+ * - `confirmWebhook` likewise: one approval endpoint per server, set
+ *   at the top level (all servers) or in the section, never both.
  */
 export function validatePolicy(input: unknown): Policy {
   if (!isPlainObjectValue(input)) {
@@ -621,6 +741,11 @@ export function validatePolicy(input: unknown): Policy {
             `${display}.responseInspection: set responseInspection either at the top level ` +
             `(all servers) or per-server, not both — merging the two could silently drop ` +
             `per-tool rules or patterns, so gatepost refuses instead of guessing`);
+        if (top.confirmWebhook !== undefined && fields.confirmWebhook !== undefined)
+          problems.push(
+            `${display}.confirmWebhook: set confirmWebhook either at the top level ` +
+            `(one approval endpoint for all servers) or per-server, not both — ` +
+            `gatepost refuses to guess which endpoint may approve this server's calls`);
       }
     }
   }
@@ -757,6 +882,8 @@ const clonePolicyValue = <T>(value: T): T =>
  * - `onToolDrift`: the stricter side wins (`"deny"` beats `"warn"`).
  * - `responseInspection`: whichever side sets it (setting both is a
  *   validation error, never a silent merge).
+ * - `confirmWebhook`: whichever side sets it (both is likewise an
+ *   error — the approval endpoint is never guessed).
  *
  * Selecting is strict, because falling back to the shared defaults
  * would apply the widest policy to the wrong server: a policy with
@@ -817,6 +944,8 @@ export function resolvePolicy(policy: Policy, serverName?: string): Policy {
   if (drift !== undefined) merged.onToolDrift = drift;
   const inspection = section.responseInspection ?? top.responseInspection;
   if (inspection !== undefined) merged.responseInspection = clonePolicyValue(inspection);
+  const webhook = section.confirmWebhook ?? top.confirmWebhook;
+  if (webhook !== undefined) merged.confirmWebhook = clonePolicyValue(webhook);
   return validatePolicy(merged);
 }
 
@@ -1342,6 +1471,20 @@ export function evaluateCall(policy: Policy, call: ToolCall): Verdict {
   return { decision: "allow", reasons, redactedArgs };
 }
 
+/** Audit-safe detail about one confirmation attempt. `detail` is a
+ *  fixed code (e.g. "invalid-response", "network-error",
+ *  "missing-secret"), never free text from the endpoint. */
+export interface ConfirmAuditDetail {
+  channel: "webhook";
+  outcome: "approved" | "rejected" | "timeout" | "unavailable";
+  /** Correlation id sent as `requestId` / `X-Gatepost-Request-Id`. */
+  requestId: string;
+  /** HTTP status, when a response was received. */
+  status?: number;
+  latencyMs: number;
+  detail?: string;
+}
+
 export interface AuditEntry {
   /** Audit schema version (1 = hash-chained entries). Absent on pre-chain logs. */
   v?: 1;
@@ -1361,10 +1504,15 @@ export interface AuditEntry {
   entryHash?: string;
   /** How a confirm verdict was resolved: "confirm-allowed" (flag),
    *  "confirm-approved" / "confirm-rejected" / "confirm-timeout" /
-   *  "confirm-unavailable" (interactive prompt). Response-inspection
-   *  entries use "response-redacted" / "response-blocked" /
-   *  "response-audit" / "response-truncated". */
+   *  "confirm-unavailable" (terminal prompt or webhook; see `confirm`
+   *  for the channel). Response-inspection entries use
+   *  "response-redacted" / "response-blocked" / "response-audit" /
+   *  "response-truncated". */
   override?: string;
+  /** Confirmation channel detail, when a confirmer reports it
+   *  (webhook). Never carries the webhook URL (its path/query can be
+   *  a credential), the signing secret, or the response body. */
+  confirm?: ConfirmAuditDetail;
   /** Response-inspection findings: rule names and match counts only.
    *  The matched secret text is never written to the audit log. */
   findings?: ResponseFinding[];
@@ -1440,7 +1588,7 @@ export function verifyAuditChain(entries: AuditEntry[]): number {
 
 export function auditLog(
   path: string, call: ToolCall, verdict: Verdict,
-  extra: Pick<AuditEntry, "dryRun" | "shadow" | "override" | "findings" | "server"> = {},
+  extra: Pick<AuditEntry, "dryRun" | "shadow" | "override" | "findings" | "server" | "confirm"> = {},
 ): AuditEntry {
   const base: Omit<AuditEntry, "entryHash"> = {
     v: 1, ts: new Date().toISOString(), tool: call.tool,
@@ -1590,6 +1738,8 @@ export interface GatepostTraceEvent {
     override?: string;
     /** Selected server name, when the audit entry carried one. */
     server?: string;
+    /** Confirmation channel detail, when the audit entry carried one. */
+    confirm?: ConfirmAuditDetail;
   };
   status: "ok" | "error";
   durationMs: 0;
@@ -1597,6 +1747,26 @@ export interface GatepostTraceEvent {
 export interface GatepostTrace {
   header: GatepostTraceHeader;
   events: GatepostTraceEvent[];
+}
+
+/** Structural check for a parsed audit entry's `confirm` detail:
+ *  only the known fields with known shapes survive a round-trip, so a
+ *  hand-edited log cannot smuggle arbitrary data into trace exports. */
+function isConfirmAuditDetail(v: unknown): v is ConfirmAuditDetail {
+  if (!v || typeof v !== "object" || Array.isArray(v)) return false;
+  const c = v as Record<string, unknown>;
+  return c.channel === "webhook" &&
+    (c.outcome === "approved" || c.outcome === "rejected" ||
+     c.outcome === "timeout" || c.outcome === "unavailable") &&
+    typeof c.requestId === "string" && c.requestId.length <= 128 &&
+    typeof c.latencyMs === "number" && Number.isFinite(c.latencyMs) && c.latencyMs >= 0 &&
+    (c.status === undefined ||
+      (typeof c.status === "number" && Number.isInteger(c.status) &&
+       c.status >= 100 && c.status <= 599)) &&
+    (c.detail === undefined ||
+      (typeof c.detail === "string" && /^[a-z][a-z-]{0,63}$/.test(c.detail))) &&
+    Object.keys(c).every((k) =>
+      ["channel", "outcome", "requestId", "status", "latencyMs", "detail"].includes(k));
 }
 
 /** Canonical JSON: recursively sorted keys (same scheme as the recorder). */
@@ -1634,6 +1804,7 @@ export function parseAuditLog(text: string): AuditEntry[] {
       ...(typeof e.entryHash === "string" ? { entryHash: e.entryHash } : {}),
       ...(typeof e.override === "string" ? { override: e.override } : {}),
       ...(typeof e.server === "string" ? { server: e.server } : {}),
+      ...(isConfirmAuditDetail(e.confirm) ? { confirm: e.confirm } : {}),
       ...(Array.isArray(e.findings)
         ? { findings: e.findings.filter(
             (f): f is ResponseFinding => !!f && typeof f === "object" &&
@@ -1681,6 +1852,7 @@ export function auditToTrace(
         ...(entry.dryRun ? { dryRun: true } : {}),
         ...(entry.override ? { override: entry.override } : {}),
         ...(entry.server ? { server: entry.server } : {}),
+        ...(entry.confirm ? { confirm: entry.confirm } : {}),
       },
       // A denied / unapproved-confirm call did not run: error, not ok.
       status: forwarded ? "ok" : "error",

@@ -28,11 +28,17 @@ Usage:
         --shadow                audit-only rollout: forward everything,
                                 audit what would be denied/confirmed and
                                 any tools/list drift (alias: --dry-run)
-        --confirm-mode <mode>   deny (default) | prompt | allow
+        --confirm-mode <mode>   deny (default) | prompt | webhook | allow
                                 "prompt" asks a human on the controlling
                                 terminal (/dev/tty); timeout or no terminal
-                                denies. "allow" forwards without asking.
-        --confirm-timeout <s>   seconds to wait for an answer (default 30)
+                                denies. "webhook" POSTs to the policy's
+                                confirmWebhook URL (GUI clients with no
+                                terminal) and forwards only on an explicit
+                                {"approved":true} response; timeout,
+                                non-2xx, or a malformed response denies.
+                                "allow" forwards without asking.
+        --confirm-timeout <s>   seconds to wait for an answer (default 30;
+                                overrides confirmWebhook.timeoutMs)
         --env-allow <names>     comma-separated env vars the server child
                                 may inherit (repeatable). With this (or
                                 --env-minimal) the child gets only a small
@@ -48,9 +54,10 @@ Usage:
                                 entries are tagged with the name.
       Policy fields beyond the tool allowlist (see README): limits
       (call budgets), allowMethods, argConstraints, pinnedTools
-      (rug-pull fingerprints), and responseInspection — inspect
+      (rug-pull fingerprints), responseInspection — inspect
       tools/call output for leaked credentials (redact/block/audit,
-      per-tool rules; unset = pass-through).
+      per-tool rules; unset = pass-through) — and confirmWebhook
+      (out-of-band approval endpoint for --confirm-mode webhook).
 
   mcp-gatepost fingerprint <tools.json | ->
       Fingerprint a tools/list result ({"tools":[...]}, a bare array, or a
@@ -186,8 +193,9 @@ async function main(): Promise<void> {
     const policyPath = flagValue(opts, "--policy");
     if (!policyPath) fail("proxy requires --policy <policy.json>");
     const confirmMode = flagValue(opts, "--confirm-mode") ?? "deny";
-    if (confirmMode !== "deny" && confirmMode !== "allow" && confirmMode !== "prompt") {
-      fail(`--confirm-mode must be "deny", "prompt" or "allow", got "${confirmMode}"`);
+    if (confirmMode !== "deny" && confirmMode !== "allow" &&
+        confirmMode !== "prompt" && confirmMode !== "webhook") {
+      fail(`--confirm-mode must be "deny", "prompt", "webhook" or "allow", got "${confirmMode}"`);
     }
     const timeoutRaw = flagValue(opts, "--confirm-timeout");
     const confirmTimeoutMs = timeoutRaw === undefined ? undefined : Number(timeoutRaw) * 1000;
@@ -220,7 +228,7 @@ async function main(): Promise<void> {
       command: serverCmd[0],
       args: serverCmd.slice(1),
       shadow: opts.includes("--shadow") || opts.includes("--dry-run"),
-      confirmMode: confirmMode as "deny" | "allow" | "prompt",
+      confirmMode: confirmMode as "deny" | "allow" | "prompt" | "webhook",
       confirmTimeoutMs,
       auditPath: flagValue(opts, "--audit"),
       envAllow: envRestricted ? envAllow : undefined,

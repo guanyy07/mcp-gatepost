@@ -13,7 +13,8 @@ exfiltrate data, or run destructive commands. mcp-gatepost sits on stdio
 between your MCP client and a local server (one process per server,
 sharing one policy file — see per-server policies below): it allowlists tools, pins
 their fingerprints against rug pulls, constrains arguments (paths,
-domains, patterns), asks a human on the terminal before writes, inspects
+domains, patterns), asks a human before writes (terminal prompt, or an
+approval webhook for GUI clients), inspects
 tool *output* for leaked credentials, and keeps a redacted, hash-chained
 audit log. Roll it out in **shadow mode**
 (audit-only) first, then enforce.
@@ -110,6 +111,7 @@ $ echo $?
 | `allowMethods` | Client->server method allowlist (exact / trailing `*` glob). When set, unlisted methods (`resources/read`, …) are refused and audited instead of forwarded ungated. No implicit baseline. |
 | `limits` | Call budgets / circuit breakers (below): per-tool-glob rate, session total, and identical-repeat caps. |
 | `responseInspection` | Inspect `tools/call` output for leaked secrets (below): `true` for defaults, or an object with action/patterns/per-tool rules. Unset = responses pass through untouched. |
+| `confirmWebhook` | Out-of-band approval endpoint for `--confirm-mode webhook` (below): GUI clients with no terminal POST confirm requests here; only `{"approved":true}` forwards the call. |
 | `servers` | Per-server sections for proxying several servers from one policy file (below). Top level = shared defaults and a ceiling; each proxy selects its section with `--server-name`. |
 
 Tool patterns are exact names or a single trailing `*` glob (`search_*`),
@@ -136,6 +138,8 @@ lists of those servers:
   and clicks confirmed, cloud-metadata URLs denied.
 - `policy.readonly.json`, `policy.dev.json` — generic read-only and dev
   profiles.
+- `policy.webhook.json` — starter policy plus a local approval webhook
+  (`confirmWebhook`) for GUI clients; run with `--confirm-mode webhook`.
 
 ### Decision order
 
@@ -203,6 +207,7 @@ relax what the top level forbids:
 | `argConstraints`, `limits` | **Concatenated** — both sides' rules apply, stricter outcome wins per call. |
 | `pinnedTools` | Merged per tool; the same tool pinned to different fingerprints at top level vs section is a startup error. `pinnedToolsListHash` likewise must agree. Put each server's pins in its section (from `fingerprint`, below). |
 | `onToolDrift` | Stricter side wins (`"deny"` beats `"warn"`). |
+| `confirmWebhook` | Whichever side sets it. Setting it in **both** places is a startup error — gatepost refuses to guess which endpoint may approve a server's calls. |
 | `responseInspection` | Whichever side sets it. Setting it in **both** places is a startup error — merging could silently drop per-tool rules/patterns, so gatepost refuses instead of guessing. Set it once: top level for all servers, or inside each section that needs it. |
 
 Selection is strict, because falling back to the shared defaults would
@@ -233,6 +238,96 @@ policy rather than evaluating the shared defaults alone.
 `runProxy({ policy, serverName })` resolves and tags audit entries;
 with a flat policy the name is a label only (the CLI requires a
 matching section).
+
+### Webhook confirmation (`confirmWebhook` + `--confirm-mode webhook`)
+
+The terminal prompt needs a controlling terminal; GUI clients
+(Claude Desktop, Cursor, …) don't have one, so confirm tools were
+simply refused there. Webhook mode asks out of band instead: point
+the policy at an approval endpoint you run — a small local service
+that shows a dialog, a phone-approval bridge, a chat-bot callback —
+and start the proxy with `--confirm-mode webhook` (see
+[`examples/policy.webhook.json`](examples/policy.webhook.json)):
+
+```json
+"confirmWebhook": {
+  "url": "http://127.0.0.1:8765/confirm",
+  "timeoutMs": 60000,
+  "secretEnv": "GATEPOST_WEBHOOK_SECRET",
+  "includeRedactedArgs": true
+}
+```
+
+For each confirm call the proxy POSTs one JSON request and waits
+(`timeoutMs`, default 30s; `--confirm-timeout` overrides). The
+endpoint answers with exactly `{"approved":true}` or
+`{"approved":false}` — one boolean key, `Content-Type:
+application/json`, 2xx. **Everything else denies** (fail closed):
+rejection, timeout, non-2xx, a redirect (never followed — the
+decision cannot be bounced elsewhere), a malformed/oversized body,
+extra or duplicate keys, network/TLS errors. `--confirm-mode
+webhook` without `confirmWebhook` in the policy refuses to start;
+a configured webhook in any other mode is announced as unused, and
+shadow mode never sends approval requests (calls are forwarded
+anyway — asking would train rubber-stamping). `check` never calls
+the webhook; it still just reports the `confirm` verdict.
+
+**What the endpoint learns.** By default, not the arguments: the
+body carries the tool name, the confirm reasons, the server name
+(when `--server-name` is used), a `requestId`, timestamps, and an `argsSummary` of top-level
+argument keys with value types/lengths — enough to know *what kind*
+of call wants approval, without file contents, message bodies, or
+secrets leaving the machine. Raw argument values are never sent,
+and neither is a hash of them (a sha256 of a lone file path is
+dictionary-confirmable; `requestId` is the correlation handle).
+`includeRedactedArgs: true` additionally sends the redacted
+arguments (what the terminal prompt shows) for a trusted endpoint
+that must display them — redaction strips known secret shapes and
+sensitive keys, but paths and content still travel, so leave it off
+for hosted/remote endpoints and on only for a local approval
+service you trust. Note the trade-off: with the default summary the
+approver cannot see e.g. *which* path a `write_file` targets, so a
+remote approver is approving the tool, not the exact call.
+
+**Authenticating requests.** With `secretEnv`, each request is
+HMAC-SHA256 signed with that environment variable's value (read
+from gatepost's own environment per request — pair it with
+`--env-minimal`/`--env-allow` so the server child does not inherit
+it either): header `X-Gatepost-Signature:
+sha256=<hex>` over `<X-Gatepost-Timestamp>.<raw body>` (unix
+seconds), Stripe-style, so the receiver can verify authenticity
+and reject stale replays (e.g. timestamps older than 5 minutes). The secret never appears in the policy
+file, the request, or the audit log; if the variable is missing or
+empty, calls are denied *unsent* rather than sent unsigned.
+Without `secretEnv`, anyone who can reach the endpoint can also
+POST to it — and, more importantly, the endpoint's answer is
+trusted as-is, so protect who can answer (loopback bind, your own
+auth) either way.
+
+**URL rules / SSRF.** The URL comes only from your local policy
+file — never from the MCP server or tool arguments — so the agent
+cannot aim it. Validation still refuses configurations that weaken
+the channel: http/https only, no embedded credentials
+(`user:pass@host`), no `#fragment`, and plain http only to loopback
+(`localhost`, `127.0.0.0/8`, `::1`) — a local approval service is
+the main use case, but an http approval *response* from the network
+could be forged by anyone on the path, so remote endpoints must be
+https (no insecure-TLS escape hatch). There is deliberately no
+private-IP blocklist: a LAN approval service over https is a
+legitimate setup, and gatepost POSTs exactly where you pointed it —
+so don't point it at an internal service that treats any POST as an
+action; only a strict `{"approved":true}` approves, but the POST
+itself still lands. Hostnames are matched syntactically (no DNS
+pinning): a public name resolving to a private address still needs
+https, and its certificate must match the name.
+
+Outcomes audit exactly like terminal prompts
+(`confirm-approved` / `-rejected` / `-timeout` / `-unavailable`)
+plus a `confirm: {channel:"webhook", outcome, requestId, status?,
+latencyMs, detail?}` field inside the hash chain — never the URL
+(its path/query can themselves be a credential), the secret, or the
+response body. Library: `createWebhookConfirmer` from
+`mcp-gatepost/webhook` (injectable `fetchFn`/`env` for tests).
 
 ### Call budgets & loop circuit breaker (`limits`)
 
@@ -413,7 +508,7 @@ mcp-gatepost init [path] [--force]
 mcp-gatepost check <policy.json> <call.json | -> [--audit audit.jsonl]
                    [--server-name <name>]
 mcp-gatepost proxy --policy <policy.json> [--audit audit.jsonl]
-                   [--shadow] [--confirm-mode deny|prompt|allow]
+                   [--shadow] [--confirm-mode deny|prompt|webhook|allow]
                    [--confirm-timeout <seconds>]
                    [--env-allow NAME[,NAME...]] [--env-minimal]
                    [--server-name <name>]
@@ -461,9 +556,16 @@ mcp-gatepost audit-trace <audit.jsonl | -> [--out trace.jsonl]
   call. The outcome is recorded in the audit log (`confirm-approved`,
   `confirm-rejected`, `confirm-timeout`, `confirm-unavailable`).
   Note the client must be launched from a terminal for a prompt to reach
-  you; with a GUI client, confirm tools are simply refused.
+  you; with a GUI client, use `--confirm-mode webhook` instead (next).
+- **`--confirm-mode webhook`** asks the policy's `confirmWebhook`
+  endpoint out of band (see Webhook confirmation above) — the GUI-client
+  path. Only an explicit `{"approved":true}` forwards the call;
+  rejection, timeout, non-2xx, redirects and malformed responses all
+  deny with `-32002` (`data.confirmOutcome` / `data.confirmChannel`),
+  audited like prompt outcomes plus the webhook detail field.
 - **`--confirm-mode deny`** (default) refuses confirm tools with an
-  explanatory JSON-RPC error (`-32002`). **`--confirm-mode allow`**
+  explanatory JSON-RPC error (`-32002`) naming the prompt/webhook
+  alternatives. **`--confirm-mode allow`**
   forwards them without asking and tags the audit entry
   `override: "confirm-allowed"` — only when you have reviewed the confirm
   list and accept those tools running.
@@ -543,8 +645,9 @@ const verdict = evaluateCall(policy, { tool: "read_file", args: { path: "a.ts" }
 ```
 
 `runProxy` is exported from `mcp-gatepost/proxy` (accepts an injectable
-`confirmer` for custom UIs), and the terminal confirmer from
-`mcp-gatepost/confirm`. Response inspection is available standalone as
+`confirmer` for custom UIs), the terminal confirmer from
+`mcp-gatepost/confirm`, and the webhook confirmer from
+`mcp-gatepost/webhook`. Response inspection is available standalone as
 `inspectToolResult(policy, tool, result)` (findings, redacted result,
 block decision; input never mutated). Multi-server policies resolve
 with `resolvePolicy(policy, serverName)` (fail-closed merge, above),
@@ -578,7 +681,7 @@ current feature sets — check their docs.
 |---|---|---|---|---|
 | Checkpoint | local stdio, between your client and each server (one process per server) | network gateway in front of remote servers | inside the server | process/filesystem boundary |
 | Policy | allowlist + deny patterns + terminal confirm | centralized policy, multi-tenant controls | per-user scopes | syscall/FS restrictions |
-| Human confirm | terminal prompt per write call | varies (often approval workflows) | usually none per call | none |
+| Human confirm | terminal prompt or approval webhook per write call | varies (often approval workflows) | usually none per call | none |
 | Audit | local redacted JSONL | centralized logs | server logs | OS logs |
 | Cost to adopt | zero deps, one config change | deploy + operate a gateway | server must implement it | packaging/isolation work |
 | Not for | fleets, remote HTTP MCP, multi-user policy | a single laptop setup (overkill) | untrusted/prompt-injected local agent | tool-semantic decisions ("ask before send") |
@@ -626,9 +729,15 @@ laptop).
 - Audit logs are hash-chained (tamper-evident) but not tamper-proof,
   and there is no rotation or fsync guarantee. Redaction covers known key names and
   secret shapes, not arbitrary secrets in free-text values.
-- Confirmation needs a controlling terminal. Several proxied servers
-  sharing one terminal will contend for it; prompts from different
-  gatepost processes are not coordinated.
+- Terminal confirmation needs a controlling terminal; several proxied
+  servers sharing one terminal will contend for it, and prompts from
+  different gatepost processes are not coordinated. Webhook
+  confirmation moves that trust to the approval endpoint: whoever can
+  answer `{"approved":true}` for it — or forge its response, which is
+  why remote endpoints must be https — can approve confirm tools, and
+  the endpoint learns the tool/summary (or redacted args, if you opted
+  in). An unreachable endpoint only denies (fail closed), so it is an
+  availability dependency for confirm tools, not a bypass.
 - stdio transport only; no HTTP/SSE proxying. Several servers means
   several gatepost processes sharing one policy file (`servers` +
   `--server-name`); the name is an operator-asserted label, not an
@@ -648,7 +757,8 @@ signal/EOF forwarding so servers don't orphan.
 - [x] Per-server policies when proxying several servers (`servers` sections + `--server-name`)
 - [x] Response/output inspection and redaction (`responseInspection` in the policy)
 - [x] Environment allowlist for the server child (`--env-allow`/`--env-minimal`)
-- [ ] Out-of-band confirmation (webhook / OS dialog) for GUI clients
+- [x] Out-of-band confirmation via webhook for GUI clients (`confirmWebhook` + `--confirm-mode webhook`)
+- [ ] OS dialog confirmation (native macOS/Windows/Linux prompts) for GUI clients
 - [ ] Audit replay / report viewer
 - Non-goals (won't do): OAuth/RBAC, multi-tenant gateway, HTTP/SSE
   proxying, user accounts — use a gateway/server-side auth for those

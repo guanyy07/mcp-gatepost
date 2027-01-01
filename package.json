@@ -1,7 +1,7 @@
 {
   "name": "mcp-gatepost",
   "version": "1.1.0",
-  "description": "Local least-privilege policy and audit proxy for MCP tool calls: allowlist, deny, interactive terminal confirmation, response inspection/redaction, per-server policies, redacted audit log.",
+  "description": "Local least-privilege policy and audit proxy for MCP tool calls: allowlist, deny, terminal/webhook confirmation, response inspection/redaction, per-server policies, redacted audit log.",
   "type": "module",
   "bin": {
     "mcp-gatepost": "dist/src/cli.js"
@@ -63,6 +63,10 @@
     "./confirm": {
       "types": "./dist/src/confirm.d.ts",
       "import": "./dist/src/confirm.js"
+    },
+    "./webhook": {
+      "types": "./dist/src/webhook.d.ts",
+      "import": "./dist/src/webhook.js"
     },
     "./package.json": "./package.json"
   },

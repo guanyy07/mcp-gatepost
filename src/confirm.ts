@@ -2,11 +2,18 @@ import { createHash } from "node:crypto";
 import { openSync, closeSync } from "node:fs";
 import { ReadStream as TtyReadStream, WriteStream as TtyWriteStream } from "node:tty";
 import { createInterface, type Interface } from "node:readline";
-import type { ToolCall, Verdict } from "./index.js";
+import type { ConfirmAuditDetail, ToolCall, Verdict } from "./index.js";
 
 /** Outcome of asking a human. Anything but "approved" fails closed. */
 export type ConfirmOutcome = "approved" | "rejected" | "timeout" | "unavailable";
-export type Confirmer = ((call: ToolCall, verdict: Verdict) => Promise<ConfirmOutcome>) & {
+/** A confirmer may also report audit-safe channel detail (the webhook
+ *  confirmer does); the proxy records it in the audit entry. */
+export interface ConfirmResult {
+  outcome: ConfirmOutcome;
+  confirmAudit?: ConfirmAuditDetail;
+}
+export type Confirmer = ((call: ToolCall, verdict: Verdict) =>
+  Promise<ConfirmOutcome | ConfirmResult>) & {
   /** Release the terminal, if the confirmer holds one. */
   close?: () => void;
 };

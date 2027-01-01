@@ -4,12 +4,13 @@ import {
   auditLog, CallLimiter, describeDrift, diffToolFingerprints, ensureAuditFile, evaluateCall,
   fingerprintTools, hasDrift, inspectToolResult, isMethodAllowed, resolvePolicy,
   responseActionFor, responseInspectionEnabled, serverNameProblem,
-  type McpToolDef, type Policy, type ResponseFinding, type ToolCall,
-  type ToolsFingerprint, type Verdict,
+  type ConfirmAuditDetail, type McpToolDef, type Policy, type ResponseFinding,
+  type ToolCall, type ToolsFingerprint, type Verdict,
 } from "./index.js";
 import { createTtyConfirmer, type Confirmer } from "./confirm.js";
+import { createWebhookConfirmer } from "./webhook.js";
 
-export type ConfirmMode = "deny" | "allow" | "prompt";
+export type ConfirmMode = "deny" | "allow" | "prompt" | "webhook";
 
 export interface ProxyOptions {
   /**
@@ -43,10 +44,18 @@ export interface ProxyOptions {
    * - "deny" (default): refuse with a JSON-RPC error.
    * - "prompt": ask a human on the controlling terminal (/dev/tty);
    *   timeout / no TTY / any non-"y" answer denies (fail closed).
+   * - "webhook": POST to the policy's `confirmWebhook` URL (for GUI
+   *   clients with no terminal); only an explicit
+   *   `{"approved":true}` response forwards the call. Requires
+   *   `confirmWebhook` in the (resolved) policy — without it the
+   *   proxy refuses to start rather than silently denying or asking
+   *   on a terminal that may not exist.
    * - "allow": forward them, tagged in the audit log.
    */
   confirmMode?: ConfirmMode;
-  /** Prompt timeout in ms (default 30_000). Only used in prompt mode. */
+  /** Confirmation timeout in ms. Prompt mode: default 30_000.
+   *  Webhook mode: overrides `confirmWebhook.timeoutMs` when set,
+   *  else that field, else 30_000. */
   confirmTimeoutMs?: number;
   /** Injectable confirmer (tests, custom UIs). Implies prompt mode. */
   confirmer?: Confirmer;
@@ -122,13 +131,6 @@ export function runProxy(opts: ProxyOptions): Promise<number> {
   const output = opts.output ?? process.stdout;
   const log = opts.log ?? ((m: string) => process.stderr.write(`mcp-gatepost: ${m}\n`));
   const confirmMode: ConfirmMode = opts.confirmer ? "prompt" : (opts.confirmMode ?? "deny");
-  const confirmTimeoutMs = opts.confirmTimeoutMs ?? 30_000;
-  if (!Number.isFinite(confirmTimeoutMs) || confirmTimeoutMs <= 0 || confirmTimeoutMs > 600_000) {
-    log(`invalid confirm timeout ${confirmTimeoutMs}ms (must be 1..600000)`);
-    return Promise.resolve(2);
-  }
-  const confirmer = opts.confirmer ?? createTtyConfirmer({ timeoutMs: confirmTimeoutMs, log });
-
   if (opts.serverName !== undefined) {
     const problem = serverNameProblem(opts.serverName);
     if (problem) { log(problem); return Promise.resolve(2); }
@@ -145,8 +147,45 @@ export function runProxy(opts: ProxyOptions): Promise<number> {
   if (opts.serverName !== undefined)
     log(`server "${opts.serverName}" selected; audit entries are tagged with this name`);
   const serverAudit = opts.serverName !== undefined ? { server: opts.serverName } : {};
-
   const shadow = opts.shadow === true || opts.dryRun === true;
+
+  // Confirmation channel. Webhook mode needs the endpoint from the
+  // resolved policy (top level or this server's section): without one
+  // there is nobody to ask, so refuse to start (server never spawned)
+  // instead of silently falling back to deny/prompt. A configured
+  // webhook in any other mode is unused — say so, never silently.
+  // Shadow mode never asks anyone: calls are forwarded anyway, and
+  // firing real approval requests for them would train the approver
+  // to rubber-stamp.
+  if (confirmMode === "webhook" && !policy.confirmWebhook) {
+    log(`--confirm-mode webhook requires "confirmWebhook": { "url": ... } in the policy` +
+      `${opts.serverName !== undefined ? ` (top level or servers.${opts.serverName})` : ""}; ` +
+      `refusing to start without an approval endpoint`);
+    return Promise.resolve(2);
+  }
+  if (policy.confirmWebhook && confirmMode !== "webhook")
+    log(`WARNING: policy sets confirmWebhook but --confirm-mode is "${confirmMode}"; ` +
+      `the webhook will not be used (pass --confirm-mode webhook to enable it)`);
+  if (policy.confirmWebhook && confirmMode === "webhook" && shadow)
+    log("WARNING: shadow mode forwards confirmTools without asking; " +
+      "no webhook approval requests will be sent while shadowing");
+  const confirmTimeoutMs = opts.confirmTimeoutMs ??
+    (confirmMode === "webhook" ? policy.confirmWebhook?.timeoutMs : undefined) ?? 30_000;
+  if (!Number.isFinite(confirmTimeoutMs) || confirmTimeoutMs <= 0 || confirmTimeoutMs > 600_000) {
+    log(`invalid confirm timeout ${confirmTimeoutMs}ms (must be 1..600000)`);
+    return Promise.resolve(2);
+  }
+  let confirmer: Confirmer;
+  try {
+    confirmer = opts.confirmer ?? (confirmMode === "webhook"
+      ? createWebhookConfirmer(policy.confirmWebhook!, {
+          timeoutMs: confirmTimeoutMs, serverName: opts.serverName, log,
+        })
+      : createTtyConfirmer({ timeoutMs: confirmTimeoutMs, log }));
+  } catch (e) {
+    log(`invalid policy: ${(e as Error).message}`);
+    return Promise.resolve(2);
+  }
   const limiter = new CallLimiter(policy);
   if (shadow) log("WARNING: shadow mode (--shadow/--dry-run) is on; policy is NOT enforced, would-deny calls and tool drift are only audited");
   if (confirmMode === "allow") log("WARNING: --confirm-mode allow; confirmTools will run without human confirmation");
@@ -533,13 +572,15 @@ export function runProxy(opts: ProxyOptions): Promise<number> {
     /** Returns false when auditing is configured but the write failed. */
     const audit = (
       call: ToolCall, verdict: Verdict, override?: string, findings?: ResponseFinding[],
+      confirm?: ConfirmAuditDetail,
     ): boolean => {
       if (!opts.auditPath) return true;
       try {
         auditLog(opts.auditPath, call, verdict,
           { ...serverAudit, ...(shadow ? { dryRun: true, shadow: true } : {}),
             ...(override ? { override } : {}),
-            ...(findings?.length ? { findings } : {}) });
+            ...(findings?.length ? { findings } : {}),
+            ...(confirm ? { confirm } : {}) });
         return true;
       } catch (e) {
         log(`cannot write audit log "${opts.auditPath}": ${(e as Error).message}`);
@@ -633,7 +674,7 @@ export function runProxy(opts: ProxyOptions): Promise<number> {
       }
       // One gated-forward path for allow / confirm-allowed /
       // confirm-approved: budget check, fail-closed audit, forward.
-      const forwardGated = (override?: string): void => {
+      const forwardGated = (override?: string, confirm?: ConfirmAuditDetail): void => {
         const limitReasons = limiter.check(call);
         if (limitReasons.length) {
           const denied: Verdict = { decision: "deny", reasons: limitReasons, redactedArgs: verdict.redactedArgs };
@@ -644,7 +685,7 @@ export function runProxy(opts: ProxyOptions): Promise<number> {
             { decision: "deny", reasons: limitReasons, ...(audited ? {} : { auditFailed: true }) });
           return;
         }
-        if (!audit(call, verdict, override)) {
+        if (!audit(call, verdict, override, undefined, confirm)) {
           rpcError(msg, ERR_POLICY_DENIED, "mcp-gatepost: audit log write failed; call denied (fail closed)",
             { decision: "deny", reasons: ["audit log write failed"] });
           return;
@@ -657,14 +698,18 @@ export function runProxy(opts: ProxyOptions): Promise<number> {
         forwardGated("confirm-allowed");
         return;
       }
-      if (verdict.decision === "confirm" && confirmMode === "prompt") {
-        const outcome = await confirmer(call, verdict);
-        if (outcome === "approved") { forwardGated("confirm-approved"); return; }
-        const audited = audit(call, verdict, `confirm-${outcome}`);
+      if (verdict.decision === "confirm" &&
+          (confirmMode === "prompt" || confirmMode === "webhook")) {
+        const result = await confirmer(call, verdict);
+        const outcome = typeof result === "string" ? result : result.outcome;
+        const confirmAudit = typeof result === "string" ? undefined : result.confirmAudit;
+        if (outcome === "approved") { forwardGated("confirm-approved", confirmAudit); return; }
+        const audited = audit(call, verdict, `confirm-${outcome}`, undefined, confirmAudit);
         rpcError(msg, ERR_CONFIRM_REQUIRED,
           `mcp-gatepost: tool "${name}" requires human confirmation and was not approved (${outcome}). ` +
           `(${verdict.reasons.join("; ")})`,
           { decision: "confirm", reasons: verdict.reasons, confirmOutcome: outcome,
+            ...(confirmAudit ? { confirmChannel: confirmAudit.channel } : {}),
             ...(audited ? {} : { auditFailed: true }) });
         return;
       }
@@ -676,7 +721,8 @@ export function runProxy(opts: ProxyOptions): Promise<number> {
       rpcError(msg, isConfirm ? ERR_CONFIRM_REQUIRED : ERR_POLICY_DENIED,
         isConfirm
           ? `mcp-gatepost: tool "${name}" requires human confirmation. Restart with ` +
-            `--confirm-mode prompt to be asked on the terminal, or remove it from confirmTools. ` +
+            `--confirm-mode prompt to be asked on the terminal, --confirm-mode webhook ` +
+            `with a policy confirmWebhook URL (GUI clients), or remove it from confirmTools. ` +
             `(${verdict.reasons.join("; ")})`
           : `mcp-gatepost: tool call denied by policy: ${verdict.reasons.join("; ")}`,
         { decision: verdict.decision, reasons: verdict.reasons,
