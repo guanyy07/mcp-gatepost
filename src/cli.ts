@@ -32,7 +32,7 @@ Usage:
         --shadow                audit-only rollout: forward everything,
                                 audit what would be denied/confirmed and
                                 any tools/list drift (alias: --dry-run)
-        --confirm-mode <mode>   deny (default) | prompt | webhook | allow
+        --confirm-mode <mode>   deny (default) | prompt | webhook | os-dialog | allow
                                 "prompt" asks a human on the controlling
                                 terminal (/dev/tty); timeout or no terminal
                                 denies. "webhook" POSTs to the policy's
@@ -40,7 +40,13 @@ Usage:
                                 terminal) and forwards only on an explicit
                                 {"approved":true} response; timeout,
                                 non-2xx, or a malformed response denies.
-                                "allow" forwards without asking.
+                                "os-dialog" shows a native OS dialog
+                                (macOS osascript, Linux zenity/kdialog,
+                                Windows PowerShell/WinForms) for GUI
+                                clients; only the affirmative button
+                                forwards — denial, close, timeout, a
+                                missing dialog tool, or no display
+                                denies. "allow" forwards without asking.
         --confirm-timeout <s>   seconds to wait for an answer (default 30;
                                 overrides confirmWebhook.timeoutMs)
         --env-allow <names>     comma-separated env vars the server child
@@ -217,8 +223,9 @@ async function main(): Promise<void> {
     if (!policyPath) fail("proxy requires --policy <policy.json>");
     const confirmMode = flagValue(opts, "--confirm-mode") ?? "deny";
     if (confirmMode !== "deny" && confirmMode !== "allow" &&
-        confirmMode !== "prompt" && confirmMode !== "webhook") {
-      fail(`--confirm-mode must be "deny", "prompt", "webhook" or "allow", got "${confirmMode}"`);
+        confirmMode !== "prompt" && confirmMode !== "webhook" &&
+        confirmMode !== "os-dialog") {
+      fail(`--confirm-mode must be "deny", "prompt", "webhook", "os-dialog" or "allow", got "${confirmMode}"`);
     }
     const timeoutRaw = flagValue(opts, "--confirm-timeout");
     const confirmTimeoutMs = timeoutRaw === undefined ? undefined : Number(timeoutRaw) * 1000;
@@ -251,7 +258,7 @@ async function main(): Promise<void> {
       command: serverCmd[0],
       args: serverCmd.slice(1),
       shadow: opts.includes("--shadow") || opts.includes("--dry-run"),
-      confirmMode: confirmMode as "deny" | "allow" | "prompt" | "webhook",
+      confirmMode: confirmMode as "deny" | "allow" | "prompt" | "webhook" | "os-dialog",
       confirmTimeoutMs,
       auditPath: flagValue(opts, "--audit"),
       envAllow: envRestricted ? envAllow : undefined,

@@ -1473,14 +1473,18 @@ export function evaluateCall(policy: Policy, call: ToolCall): Verdict {
 
 /** Audit-safe detail about one confirmation attempt. `detail` is a
  *  fixed code (e.g. "invalid-response", "network-error",
- *  "missing-secret"), never free text from the endpoint. */
+ *  "missing-secret", "dialog-unavailable"), never free text from the
+ *  endpoint or dialog tool. */
 export interface ConfirmAuditDetail {
-  channel: "webhook";
+  channel: "webhook" | "os-dialog";
   outcome: "approved" | "rejected" | "timeout" | "unavailable";
-  /** Correlation id sent as `requestId` / `X-Gatepost-Request-Id`. */
+  /** Correlation id (webhook: sent as `requestId` /
+   *  `X-Gatepost-Request-Id`; OS dialog: local correlation only). */
   requestId: string;
-  /** HTTP status, when a response was received. */
+  /** HTTP status, when a webhook response was received. */
   status?: number;
+  /** Native dialog tool that was asked, for `channel: "os-dialog"`. */
+  dialog?: "osascript" | "zenity" | "kdialog" | "powershell";
   latencyMs: number;
   detail?: string;
 }
@@ -1504,14 +1508,15 @@ export interface AuditEntry {
   entryHash?: string;
   /** How a confirm verdict was resolved: "confirm-allowed" (flag),
    *  "confirm-approved" / "confirm-rejected" / "confirm-timeout" /
-   *  "confirm-unavailable" (terminal prompt or webhook; see `confirm`
-   *  for the channel). Response-inspection entries use
+   *  "confirm-unavailable" (terminal prompt, webhook, or OS dialog;
+   *  see `confirm` for the channel). Response-inspection entries use
    *  "response-redacted" / "response-blocked" / "response-audit" /
    *  "response-truncated". */
   override?: string;
   /** Confirmation channel detail, when a confirmer reports it
-   *  (webhook). Never carries the webhook URL (its path/query can be
-   *  a credential), the signing secret, or the response body. */
+   *  (webhook / OS dialog). Never carries the webhook URL (its
+   *  path/query can be a credential), the signing secret, the
+   *  response body, or dialog text/arguments. */
   confirm?: ConfirmAuditDetail;
   /** Response-inspection findings: rule names and match counts only.
    *  The matched secret text is never written to the audit log. */
@@ -1755,7 +1760,7 @@ export interface GatepostTrace {
 function isConfirmAuditDetail(v: unknown): v is ConfirmAuditDetail {
   if (!v || typeof v !== "object" || Array.isArray(v)) return false;
   const c = v as Record<string, unknown>;
-  return c.channel === "webhook" &&
+  return (c.channel === "webhook" || c.channel === "os-dialog") &&
     (c.outcome === "approved" || c.outcome === "rejected" ||
      c.outcome === "timeout" || c.outcome === "unavailable") &&
     typeof c.requestId === "string" && c.requestId.length <= 128 &&
@@ -1763,10 +1768,13 @@ function isConfirmAuditDetail(v: unknown): v is ConfirmAuditDetail {
     (c.status === undefined ||
       (typeof c.status === "number" && Number.isInteger(c.status) &&
        c.status >= 100 && c.status <= 599)) &&
+    (c.dialog === undefined ||
+      c.dialog === "osascript" || c.dialog === "zenity" ||
+      c.dialog === "kdialog" || c.dialog === "powershell") &&
     (c.detail === undefined ||
       (typeof c.detail === "string" && /^[a-z][a-z-]{0,63}$/.test(c.detail))) &&
     Object.keys(c).every((k) =>
-      ["channel", "outcome", "requestId", "status", "latencyMs", "detail"].includes(k));
+      ["channel", "outcome", "requestId", "status", "dialog", "latencyMs", "detail"].includes(k));
 }
 
 /** Canonical JSON: recursively sorted keys (same scheme as the recorder). */

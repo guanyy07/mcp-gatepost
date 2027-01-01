@@ -110,18 +110,18 @@ test("webhook includeRedactedArgs: redacted args sent, secrets still redacted", 
 test("webhook fail-closed: timeout, non-2xx, redirect, malformed bodies", async () => {
   const ep = await approvalServer(json(200, `{"approved":true}`));
   try {
-    const confirmer = createWebhookConfirmer({ url: ep.url }, { timeoutMs: 60 });
+    const confirmer = createWebhookConfirmer({ url: ep.url }, { timeoutMs: 300 });
 
     // Slow approver: timeout denies, and returns before the answer.
     ep.setHandler((_req, res) => {
-      const t = setTimeout(() => { try { res.end(`{"approved":true}`); } catch { /* aborted */ } }, 500);
+      const t = setTimeout(() => { try { res.end(`{"approved":true}`); } catch { /* aborted */ } }, 2000);
       res.on("close", () => clearTimeout(t));
     });
     const started = Date.now();
     let r = await confirmer(CALL, verdict()) as any;
     assert.equal(r.outcome, "timeout");
     assert.equal(r.confirmAudit.detail, "timeout");
-    assert.ok(Date.now() - started < 450, "did not wait for the late approval");
+    assert.ok(Date.now() - started < 1500, "did not wait for the late approval");
 
     const bad: Array<[string, Handler, string]> = [
       ["500 with approved body", json(500, `{"approved":true}`), "http-status"],
@@ -382,6 +382,6 @@ test("cli --confirm-mode webhook end to end; bad mode rejected", async () => {
     bad.stderr.setEncoding("utf8");
     bad.stderr.on("data", (c: string) => { err += c; });
     assert.equal(await new Promise<number | null>((r) => bad.on("exit", r)), 2);
-    assert.match(err, /--confirm-mode must be "deny", "prompt", "webhook" or "allow"/);
+    assert.match(err, /--confirm-mode must be "deny", "prompt", "webhook", "os-dialog" or "allow"/);
   } finally { await ep.close(); }
 });

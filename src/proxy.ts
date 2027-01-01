@@ -9,8 +9,9 @@ import {
 } from "./index.js";
 import { createTtyConfirmer, type Confirmer } from "./confirm.js";
 import { createWebhookConfirmer } from "./webhook.js";
+import { createOsDialogConfirmer, type OsDialogRunner } from "./os-dialog.js";
 
-export type ConfirmMode = "deny" | "allow" | "prompt" | "webhook";
+export type ConfirmMode = "deny" | "allow" | "prompt" | "webhook" | "os-dialog";
 
 export interface ProxyOptions {
   /**
@@ -50,15 +51,31 @@ export interface ProxyOptions {
    *   `confirmWebhook` in the (resolved) policy — without it the
    *   proxy refuses to start rather than silently denying or asking
    *   on a terminal that may not exist.
+   * - "os-dialog": show a native OS dialog (macOS osascript, Linux
+   *   zenity/kdialog, Windows PowerShell/WinForms) for GUI clients;
+   *   only the explicit affirmative button forwards the call.
+   *   Denial, close, timeout, a missing dialog tool, and no display
+   *   all deny (fail closed). No policy field is needed.
    * - "allow": forward them, tagged in the audit log.
    */
   confirmMode?: ConfirmMode;
-  /** Confirmation timeout in ms. Prompt mode: default 30_000.
-   *  Webhook mode: overrides `confirmWebhook.timeoutMs` when set,
-   *  else that field, else 30_000. */
+  /** Confirmation timeout in ms. Prompt/os-dialog modes: default
+   *  30_000. Webhook mode: overrides `confirmWebhook.timeoutMs` when
+   *  set, else that field, else 30_000. */
   confirmTimeoutMs?: number;
   /** Injectable confirmer (tests, custom UIs). Implies prompt mode. */
   confirmer?: Confirmer;
+  /** Injectable dialog process runner for "os-dialog" mode (tests,
+   *  custom process layers). Default spawns the native dialog tool
+   *  directly, never through a shell. */
+  osDialogRunner?: OsDialogRunner;
+  /** Platform whose native dialog "os-dialog" mode builds. Default
+   *  `process.platform`; injectable for tests. */
+  osDialogPlatform?: string;
+  /** Environment for the dialog child in "os-dialog" mode (desktop
+   *  detection, PATH, display vars). Default `process.env`; when
+   *  given it replaces the child environment. */
+  osDialogEnv?: NodeJS.ProcessEnv;
   auditPath?: string;
   input?: Readable;
   output?: Writable;
@@ -169,6 +186,9 @@ export function runProxy(opts: ProxyOptions): Promise<number> {
   if (policy.confirmWebhook && confirmMode === "webhook" && shadow)
     log("WARNING: shadow mode forwards confirmTools without asking; " +
       "no webhook approval requests will be sent while shadowing");
+  if (confirmMode === "os-dialog" && shadow)
+    log("WARNING: shadow mode forwards confirmTools without asking; " +
+      "no OS dialogs will be shown while shadowing");
   const confirmTimeoutMs = opts.confirmTimeoutMs ??
     (confirmMode === "webhook" ? policy.confirmWebhook?.timeoutMs : undefined) ?? 30_000;
   if (!Number.isFinite(confirmTimeoutMs) || confirmTimeoutMs <= 0 || confirmTimeoutMs > 600_000) {
@@ -181,7 +201,13 @@ export function runProxy(opts: ProxyOptions): Promise<number> {
       ? createWebhookConfirmer(policy.confirmWebhook!, {
           timeoutMs: confirmTimeoutMs, serverName: opts.serverName, log,
         })
-      : createTtyConfirmer({ timeoutMs: confirmTimeoutMs, log }));
+      : confirmMode === "os-dialog"
+        ? createOsDialogConfirmer({
+            timeoutMs: confirmTimeoutMs, serverName: opts.serverName, log,
+            runner: opts.osDialogRunner, platform: opts.osDialogPlatform,
+            env: opts.osDialogEnv,
+          })
+        : createTtyConfirmer({ timeoutMs: confirmTimeoutMs, log }));
   } catch (e) {
     log(`invalid policy: ${(e as Error).message}`);
     return Promise.resolve(2);
@@ -699,7 +725,8 @@ export function runProxy(opts: ProxyOptions): Promise<number> {
         return;
       }
       if (verdict.decision === "confirm" &&
-          (confirmMode === "prompt" || confirmMode === "webhook")) {
+          (confirmMode === "prompt" || confirmMode === "webhook" ||
+          confirmMode === "os-dialog")) {
         const result = await confirmer(call, verdict);
         const outcome = typeof result === "string" ? result : result.outcome;
         const confirmAudit = typeof result === "string" ? undefined : result.confirmAudit;
@@ -722,7 +749,8 @@ export function runProxy(opts: ProxyOptions): Promise<number> {
         isConfirm
           ? `mcp-gatepost: tool "${name}" requires human confirmation. Restart with ` +
             `--confirm-mode prompt to be asked on the terminal, --confirm-mode webhook ` +
-            `with a policy confirmWebhook URL (GUI clients), or remove it from confirmTools. ` +
+            `with a policy confirmWebhook URL, --confirm-mode os-dialog for a native ` +
+            `OS dialog (GUI clients), or remove it from confirmTools. ` +
             `(${verdict.reasons.join("; ")})`
           : `mcp-gatepost: tool call denied by policy: ${verdict.reasons.join("; ")}`,
         { decision: verdict.decision, reasons: verdict.reasons,

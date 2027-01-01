@@ -3,14 +3,15 @@ import {
   confirmWebhookUrlProblem, parsePolicyJson, PolicyError,
   type ConfirmAuditDetail, type ConfirmWebhook, type ToolCall, type Verdict,
 } from "./index.js";
-import type { ConfirmOutcome, Confirmer } from "./confirm.js";
+import {
+  summarizeRedactedArgs, type ConfirmOutcome, type Confirmer,
+} from "./confirm.js";
 
 export type { ConfirmWebhook };
 
 /** Response bodies are a decision, not a document: anything larger is
  *  not a well-formed approval and is refused unread beyond the cap. */
 const MAX_RESPONSE_BYTES = 16_384;
-const MAX_SUMMARY_KEYS = 50;
 
 export interface WebhookConfirmerOptions {
   /** Decision timeout in ms. Overrides `config.timeoutMs`; the proxy
@@ -26,29 +27,6 @@ export interface WebhookConfirmerOptions {
   /** Injectable fetch (tests, custom agents). Default global fetch. */
   fetchFn?: typeof fetch;
   log?: (msg: string) => void;
-}
-
-/** One top-level argument, summarized without its value. */
-interface ArgSummary { type: string; length?: number }
-
-function summarizeArgs(redactedArgs: Record<string, unknown>): {
-  summary: Record<string, ArgSummary>; truncated: boolean;
-} {
-  const summary: Record<string, ArgSummary> = {};
-  let truncated = false;
-  for (const [key, value] of Object.entries(redactedArgs)) {
-    if (Object.keys(summary).length >= MAX_SUMMARY_KEYS) { truncated = true; break; }
-    // Keys come from the redacted args, so a secret-shaped key is
-    // already placeholdered; still cap length — keys are
-    // attacker-controlled and the endpoint only needs the shape.
-    const shownKey = key.length > 64 ? `${key.slice(0, 64)}…` : key;
-    if (typeof value === "string") summary[shownKey] = { type: "string", length: value.length };
-    else if (Array.isArray(value)) summary[shownKey] = { type: "array", length: value.length };
-    else if (value && typeof value === "object")
-      summary[shownKey] = { type: "object", length: Object.keys(value).length };
-    else summary[shownKey] = { type: value === null ? "null" : typeof value };
-  }
-  return { summary, truncated };
 }
 
 /**
@@ -71,7 +49,7 @@ export function buildWebhookConfirmRequest(
   verdict: Verdict,
   meta: { requestId: string; now: Date; timeoutMs: number; serverName?: string },
 ): Record<string, unknown> {
-  const { summary, truncated } = summarizeArgs(verdict.redactedArgs);
+  const { summary, truncated } = summarizeRedactedArgs(verdict.redactedArgs);
   return {
     type: "mcp-gatepost.confirmation",
     version: 1,

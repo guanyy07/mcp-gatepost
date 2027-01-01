@@ -13,8 +13,8 @@ exfiltrate data, or run destructive commands. mcp-gatepost sits on stdio
 between your MCP client and a local server (one process per server,
 sharing one policy file — see per-server policies below): it allowlists tools, pins
 their fingerprints against rug pulls, constrains arguments (paths,
-domains, patterns), asks a human before writes (terminal prompt, or an
-approval webhook for GUI clients), inspects
+domains, patterns), asks a human before writes (terminal prompt, an
+approval webhook, or a native OS dialog for GUI clients), inspects
 tool *output* for leaked credentials, and keeps a redacted, hash-chained
 audit log. Roll it out in **shadow mode**
 (audit-only) first, then enforce.
@@ -111,7 +111,7 @@ $ echo $?
 | `allowMethods` | Client->server method allowlist (exact / trailing `*` glob). When set, unlisted methods (`resources/read`, …) are refused and audited instead of forwarded ungated. No implicit baseline. |
 | `limits` | Call budgets / circuit breakers (below): per-tool-glob rate, session total, and identical-repeat caps. |
 | `responseInspection` | Inspect `tools/call` output for leaked secrets (below): `true` for defaults, or an object with action/patterns/per-tool rules. Unset = responses pass through untouched. |
-| `confirmWebhook` | Out-of-band approval endpoint for `--confirm-mode webhook` (below): GUI clients with no terminal POST confirm requests here; only `{"approved":true}` forwards the call. |
+| `confirmWebhook` | Out-of-band approval endpoint for `--confirm-mode webhook` (below): GUI clients with no terminal POST confirm requests here; only `{"approved":true}` forwards the call. (`--confirm-mode os-dialog` needs no policy field.) |
 | `servers` | Per-server sections for proxying several servers from one policy file (below). Top level = shared defaults and a ceiling; each proxy selects its section with `--server-name`. |
 
 Tool patterns are exact names or a single trailing `*` glob (`search_*`),
@@ -329,6 +329,68 @@ latencyMs, detail?}` field inside the hash chain — never the URL
 response body. Library: `createWebhookConfirmer` from
 `mcp-gatepost/webhook` (injectable `fetchFn`/`env` for tests).
 
+### OS dialog confirmation (`--confirm-mode os-dialog`)
+
+The other GUI-client path needs no approval service at all: start
+the proxy with `--confirm-mode os-dialog` and confirm calls pop a
+native dialog on the same desktop — macOS `osascript` dialog, Linux
+`zenity` or `kdialog` (whichever is installed; KDE/Plasma desktops
+prefer `kdialog`), Windows PowerShell/WinForms `MessageBox`
+(Yes/No). No policy field is required, and the default mode is
+unchanged (`deny`); `check` never shows a dialog, and shadow mode
+shows none either (calls are forwarded anyway — asking would train
+rubber-stamping). `--confirm-timeout` (default 30s) bounds the wait.
+
+**Fail closed, like every channel.** Only the explicit affirmative
+button (**Allow**, or **Yes** on Windows) forwards the call, for
+that one call. The negative button is the default/focused button,
+so Enter denies; Esc, closing the dialog, timeout, a missing dialog
+tool (no `zenity`/`kdialog` on Linux), no reachable display, an
+unsupported platform, and any unexpected exit code all deny with
+`-32002`. On Linux a missing tool is probed and the other tool
+tried, but a dialog that was shown and answered is never re-asked
+through the second tool.
+
+**What the dialog shows.** The same summary level as the webhook
+default: tool name, confirm reasons, server name (when
+`--server-name` is used), and top-level argument keys with
+types/lengths of the redacted arguments — never raw argument
+values, so file contents, message bodies, paths, and secrets do not
+appear on screen or in the dialog process's arguments. The
+trade-off is the webhook's: you approve the tool and argument
+shape, not e.g. which path a `write_file` targets; use
+`--confirm-mode prompt` when the redacted arguments themselves must
+be visible. Untrusted text (tool name, reasons, argument keys) is
+stripped of terminal escapes/bidi controls and length-capped, and
+rendered literally (`zenity --no-markup`, rich-text escaping for
+`kdialog`).
+
+**No shell, no injection.** Dialogs are spawned directly, never
+through a shell. On macOS/Linux the text travels as argv elements
+(the AppleScript itself is a constant fed on stdin, reading title/
+message from `argv`); PowerShell's `-Command` has no separate argv
+channel, so on Windows the text is embedded as base64 literals
+decoded as UTF-8 in a constant script — quotes, `$()`, backticks,
+and newlines in tool data are inert on every platform. Outcomes
+audit like the other channels (`confirm-approved` / `-rejected` /
+`-timeout` / `-unavailable`) plus a `confirm: {channel:"os-dialog",
+outcome, requestId, dialog, latencyMs, detail?}` field inside the
+hash chain — never the dialog text. Library:
+`createOsDialogConfirmer` from `mcp-gatepost/os-dialog` (injectable
+`runner`/`platform`/`env` for tests). Anyone with access to your
+desktop session can click Allow, and a dialog can appear behind
+other windows — this is a local checkpoint, not an identity check.
+
+> **Testing honesty:** this was developed and tested on a headless
+> Linux host with no `zenity`/`kdialog` and no display. Command
+> construction, escaping, outcome mapping, missing-tool probing,
+> and timeouts for all three platforms are unit-tested through an
+> injected runner (plus a real child-process test with a fake
+> `zenity` executable), and the CLI fail-closed path is exercised
+> end to end — but the real macOS and Windows GUI dialogs, and a
+> real Linux desktop dialog, have **not** been live-tested. Reports
+> from real desktops are welcome.
+
 ### Call budgets & loop circuit breaker (`limits`)
 
 Allow/deny judges each call alone; it cannot express "the first thirty
@@ -508,7 +570,7 @@ mcp-gatepost init [path] [--force]
 mcp-gatepost check <policy.json> <call.json | -> [--audit audit.jsonl]
                    [--server-name <name>]
 mcp-gatepost proxy --policy <policy.json> [--audit audit.jsonl]
-                   [--shadow] [--confirm-mode deny|prompt|webhook|allow]
+                   [--shadow] [--confirm-mode deny|prompt|webhook|os-dialog|allow]
                    [--confirm-timeout <seconds>]
                    [--env-allow NAME[,NAME...]] [--env-minimal]
                    [--server-name <name>]
@@ -559,16 +621,24 @@ mcp-gatepost audit-report <audit.jsonl | -> [--since ISO] [--until ISO]
   call. The outcome is recorded in the audit log (`confirm-approved`,
   `confirm-rejected`, `confirm-timeout`, `confirm-unavailable`).
   Note the client must be launched from a terminal for a prompt to reach
-  you; with a GUI client, use `--confirm-mode webhook` instead (next).
+  you; with a GUI client, use `--confirm-mode webhook` or
+  `--confirm-mode os-dialog` instead (next).
 - **`--confirm-mode webhook`** asks the policy's `confirmWebhook`
   endpoint out of band (see Webhook confirmation above) — the GUI-client
   path. Only an explicit `{"approved":true}` forwards the call;
   rejection, timeout, non-2xx, redirects and malformed responses all
   deny with `-32002` (`data.confirmOutcome` / `data.confirmChannel`),
   audited like prompt outcomes plus the webhook detail field.
+- **`--confirm-mode os-dialog`** shows a native OS dialog (macOS
+  `osascript`, Linux `zenity`/`kdialog`, Windows PowerShell/WinForms)
+  — see OS dialog confirmation above. Only the affirmative button
+  forwards the call; denial, close, timeout, a missing dialog tool,
+  and no display all deny with `-32002`
+  (`data.confirmOutcome` / `data.confirmChannel`), audited like
+  prompt outcomes plus the OS-dialog detail field.
 - **`--confirm-mode deny`** (default) refuses confirm tools with an
-  explanatory JSON-RPC error (`-32002`) naming the prompt/webhook
-  alternatives. **`--confirm-mode allow`**
+  explanatory JSON-RPC error (`-32002`) naming the prompt/webhook/
+  os-dialog alternatives. **`--confirm-mode allow`**
   forwards them without asking and tags the audit entry
   `override: "confirm-allowed"` — only when you have reviewed the confirm
   list and accept those tools running.
@@ -679,9 +749,12 @@ const verdict = evaluateCall(policy, { tool: "read_file", args: { path: "a.ts" }
 ```
 
 `runProxy` is exported from `mcp-gatepost/proxy` (accepts an injectable
-`confirmer` for custom UIs), the terminal confirmer from
+`confirmer` for custom UIs, plus `osDialogRunner`/`osDialogPlatform`/
+`osDialogEnv` for os-dialog mode), the terminal confirmer from
 `mcp-gatepost/confirm`, the webhook confirmer from
-`mcp-gatepost/webhook`, and the audit report viewer
+`mcp-gatepost/webhook`, the OS-dialog confirmer
+(`createOsDialogConfirmer`, injectable `runner`/`platform`/`env`)
+from `mcp-gatepost/os-dialog`, and the audit report viewer
 (`parseAuditLogLenient` / `buildAuditReport` / `formatAuditReport` /
 `renderAuditReportHtml`) from `mcp-gatepost/report`. Response inspection is available standalone as
 `inspectToolResult(policy, tool, result)` (findings, redacted result,
@@ -717,7 +790,7 @@ current feature sets — check their docs.
 |---|---|---|---|---|
 | Checkpoint | local stdio, between your client and each server (one process per server) | network gateway in front of remote servers | inside the server | process/filesystem boundary |
 | Policy | allowlist + deny patterns + terminal confirm | centralized policy, multi-tenant controls | per-user scopes | syscall/FS restrictions |
-| Human confirm | terminal prompt or approval webhook per write call | varies (often approval workflows) | usually none per call | none |
+| Human confirm | terminal prompt, approval webhook, or native OS dialog per write call | varies (often approval workflows) | usually none per call | none |
 | Audit | local redacted JSONL | centralized logs | server logs | OS logs |
 | Cost to adopt | zero deps, one config change | deploy + operate a gateway | server must implement it | packaging/isolation work |
 | Not for | fleets, remote HTTP MCP, multi-user policy | a single laptop setup (overkill) | untrusted/prompt-injected local agent | tool-semantic decisions ("ask before send") |
@@ -773,7 +846,13 @@ laptop).
   why remote endpoints must be https — can approve confirm tools, and
   the endpoint learns the tool/summary (or redacted args, if you opted
   in). An unreachable endpoint only denies (fail closed), so it is an
-  availability dependency for confirm tools, not a bypass.
+  availability dependency for confirm tools, not a bypass. OS-dialog
+  confirmation trusts the desktop session: anyone who can click on
+  your desktop can approve, dialogs from several gatepost processes
+  are not coordinated, and a dialog may appear behind other windows
+  (timeout still denies). The dialog shows the argument summary, not
+  values, so approval is of the tool/shape rather than the exact
+  call — keep the confirm list short either way.
 - stdio transport only; no HTTP/SSE proxying. Several servers means
   several gatepost processes sharing one policy file (`servers` +
   `--server-name`); the name is an operator-asserted label, not an
@@ -794,7 +873,7 @@ signal/EOF forwarding so servers don't orphan.
 - [x] Response/output inspection and redaction (`responseInspection` in the policy)
 - [x] Environment allowlist for the server child (`--env-allow`/`--env-minimal`)
 - [x] Out-of-band confirmation via webhook for GUI clients (`confirmWebhook` + `--confirm-mode webhook`)
-- [ ] OS dialog confirmation (native macOS/Windows/Linux prompts) for GUI clients
+- [x] OS dialog confirmation (native macOS/Windows/Linux prompts) for GUI clients (`--confirm-mode os-dialog`)
 - [x] Audit replay / report viewer (`audit-report`, text/JSON/HTML)
 - Non-goals (won't do): OAuth/RBAC, multi-tenant gateway, HTTP/SSE
   proxying, user accounts — use a gateway/server-side auth for those

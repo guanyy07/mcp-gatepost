@@ -5,6 +5,45 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [1.1.0] - Unreleased (npm publish pending Trusted Publishing setup; npm latest is 1.0.0)
 
+- OS dialog confirmation for GUI clients: `--confirm-mode os-dialog`
+  pops a native dialog on the local desktop when a call hits
+  `confirmTools` — macOS `osascript` dialog, Linux `zenity`/`kdialog`
+  (whichever is installed, kdialog preferred on KDE/Plasma), Windows
+  PowerShell/WinForms `MessageBox` (Yes/No). No policy field needed;
+  the default confirm mode is unchanged, `check` never shows a
+  dialog, and shadow mode shows none. Only the explicit affirmative
+  button forwards the call (the negative button is default/focused,
+  so Enter denies); denial, close/Esc, timeout
+  (`--confirm-timeout`, default 30s), a missing dialog tool, no
+  display, an unsupported platform, and unexpected exit codes all
+  deny (fail closed). On Linux a missing tool falls through to the
+  other tool, but an answered dialog is never re-asked. The dialog
+  shows the webhook-level summary — tool, reasons, server, argument
+  keys with types/lengths of the redacted arguments — never raw
+  argument values; untrusted text is control/bidi-stripped, capped,
+  and rendered literally (`zenity --no-markup`, kdialog rich-text
+  escaping). No shell is involved: text travels as argv on
+  macOS/Linux (constant AppleScript on stdin) and as base64 literals
+  in a constant PowerShell script on Windows, so tool data cannot
+  inject into any dialog command. Audit entries keep the `confirm-*`
+  overrides and gain `confirm: {channel:"os-dialog", outcome,
+  requestId, dialog, latencyMs, detail?}` in the hash chain (never
+  the dialog text; carried into `audit-trace`/`audit-report`).
+  Library: `createOsDialogConfirmer` (`mcp-gatepost/os-dialog`
+  subpath export, injectable `runner`/`platform`/`env`), plus
+  `buildOsDialogCommands` / `formatOsDialogMessage` /
+  `interpretOsDialogResult`; `runProxy` accepts
+  `osDialogRunner`/`osDialogPlatform`/`osDialogEnv`. The shared
+  argument summarizer moved to `summarizeRedactedArgs`
+  (`mcp-gatepost/confirm`) and is used by both webhook and OS-dialog
+  modes. Testing note: developed on headless Linux without
+  zenity/kdialog or a display — all three platforms' command
+  construction, escaping, outcome mapping, probing, and timeouts are
+  unit-tested via an injected runner (plus a fake-`zenity` real
+  child-process test and a CLI missing-tool end-to-end test), but
+  real macOS/Windows GUI dialogs and a real Linux desktop dialog
+  have not been live-tested.
+
 - Audit replay / report viewer: new `audit-report` CLI command reads
   an audit log back as a human-readable report — chronological
   decision timeline, allow/deny/confirm counts, per-tool and
@@ -54,7 +93,6 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   level or in a section, never both. Library:
   `createWebhookConfirmer` (`mcp-gatepost/webhook` subpath export),
   `confirmWebhookUrlProblem`. Example: `examples/policy.webhook.json`.
-  OS-dialog confirmation remains on the roadmap.
 
 - Per-server policies: one policy file can govern several servers via
   top-level `servers: { "<name>": { ...policy fields } }` sections;

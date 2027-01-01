@@ -7,7 +7,7 @@ import type { ConfirmAuditDetail, ToolCall, Verdict } from "./index.js";
 /** Outcome of asking a human. Anything but "approved" fails closed. */
 export type ConfirmOutcome = "approved" | "rejected" | "timeout" | "unavailable";
 /** A confirmer may also report audit-safe channel detail (the webhook
- *  confirmer does); the proxy records it in the audit entry. */
+ *  and OS-dialog confirmers do); the proxy records it in the audit entry. */
 export interface ConfirmResult {
   outcome: ConfirmOutcome;
   confirmAudit?: ConfirmAuditDetail;
@@ -19,6 +19,38 @@ export type Confirmer = ((call: ToolCall, verdict: Verdict) =>
 };
 
 const MAX_PROMPT_CHARS = 2000;
+const MAX_SUMMARY_KEYS = 50;
+
+/** One top-level argument, summarized without its value. */
+export interface ArgSummary { type: string; length?: number }
+
+/**
+ * Summarize the *redacted* arguments as top-level keys with value
+ * types/lengths — the most the webhook and OS-dialog confirmers ever
+ * show by default. Raw argument values (file contents, message
+ * bodies, paths, secrets redaction cannot recognize) stay local to
+ * the proxy; lengths are of the redacted representation, so a
+ * redacted secret contributes the placeholder's length, not its own.
+ */
+export function summarizeRedactedArgs(redactedArgs: Record<string, unknown>): {
+  summary: Record<string, ArgSummary>; truncated: boolean;
+} {
+  const summary: Record<string, ArgSummary> = {};
+  let truncated = false;
+  for (const [key, value] of Object.entries(redactedArgs)) {
+    if (Object.keys(summary).length >= MAX_SUMMARY_KEYS) { truncated = true; break; }
+    // Keys come from the redacted args, so a secret-shaped key is
+    // already placeholdered; still cap length — keys are
+    // attacker-controlled and the approver only needs the shape.
+    const shownKey = key.length > 64 ? `${key.slice(0, 64)}…` : key;
+    if (typeof value === "string") summary[shownKey] = { type: "string", length: value.length };
+    else if (Array.isArray(value)) summary[shownKey] = { type: "array", length: value.length };
+    else if (value && typeof value === "object")
+      summary[shownKey] = { type: "object", length: Object.keys(value).length };
+    else summary[shownKey] = { type: value === null ? "null" : typeof value };
+  }
+  return { summary, truncated };
+}
 
 /**
  * Make untrusted text safe to print on a terminal: strip C0/C1 controls,
