@@ -10,7 +10,8 @@
 MCP gives agents tools; most setups hand over every tool with no questions
 asked. A malicious server or a prompt injection can then read secret files,
 exfiltrate data, or run destructive commands. mcp-gatepost sits on stdio
-between your MCP client and one local server: it allowlists tools, pins
+between your MCP client and a local server (one process per server,
+sharing one policy file — see per-server policies below): it allowlists tools, pins
 their fingerprints against rug pulls, constrains arguments (paths,
 domains, patterns), asks a human on the terminal before writes, inspects
 tool *output* for leaked credentials, and keeps a redacted, hash-chained
@@ -18,7 +19,7 @@ audit log. Roll it out in **shadow mode**
 (audit-only) first, then enforce.
 
 **Deliberately narrow scope.** This is a lightweight local seatbelt for a
-single user and a single stdio server. It is **not** an OAuth/RBAC layer,
+single user and their local stdio servers. It is **not** an OAuth/RBAC layer,
 not a multi-tenant gateway, not a sandbox, and it will not grow into one:
 no user accounts, no scopes, no central policy service, no HTTP proxying.
 If you need those, put a gateway or server-side auth in front of your
@@ -109,6 +110,7 @@ $ echo $?
 | `allowMethods` | Client->server method allowlist (exact / trailing `*` glob). When set, unlisted methods (`resources/read`, …) are refused and audited instead of forwarded ungated. No implicit baseline. |
 | `limits` | Call budgets / circuit breakers (below): per-tool-glob rate, session total, and identical-repeat caps. |
 | `responseInspection` | Inspect `tools/call` output for leaked secrets (below): `true` for defaults, or an object with action/patterns/per-tool rules. Unset = responses pass through untouched. |
+| `servers` | Per-server sections for proxying several servers from one policy file (below). Top level = shared defaults and a ceiling; each proxy selects its section with `--server-name`. |
 
 Tool patterns are exact names or a single trailing `*` glob (`search_*`),
 matched case-sensitively. Invalid policies (typos, wrong types, bad globs,
@@ -146,6 +148,91 @@ First match wins:
 5. **`confirmTools`** → confirm
 6. **`limits`** exceeded → deny (`-32004`, audited as `limit-exceeded`)
 7. otherwise → allow (and counted against the budgets)
+
+### Per-server policies (`servers` + `--server-name`)
+
+One policy file can govern several servers. Each server still gets its
+own gatepost process (stdio is one client ↔ one server); they share the
+file, and each process selects its section by name. See
+[`examples/policy.multi-server.json`](examples/policy.multi-server.json):
+
+```json
+{
+  "allowTools": ["read_*", "list_*", "get_*", "write_file", "create_issue"],
+  "denyTools": ["exec_*", "delete_*"],
+  "denyArgPatterns": ["\\.env", "id_(rsa|ed25519|ecdsa)"],
+  "responseInspection": { "action": "redact" },
+  "servers": {
+    "filesystem": {
+      "allowTools": ["read_*", "list_*", "write_file"],
+      "confirmTools": ["write_file"]
+    },
+    "github": {
+      "allowTools": ["get_*", "list_*", "create_issue"],
+      "confirmTools": ["create_issue"],
+      "limits": [{ "tool": "create_*", "maxSessionCalls": 20 }]
+    }
+  }
+}
+```
+
+Point each client entry at the same file with its own name (and the
+same `--audit` file, if you want one log — entries are tagged):
+
+```json
+{ "mcpServers": {
+  "filesystem": { "command": "npx", "args": ["-y", "github:guanyy07/mcp-gatepost",
+    "proxy", "--policy", "/path/policy.json", "--server-name", "filesystem",
+    "--audit", "/path/audit.jsonl", "--", "npx", "-y", "server-filesystem", "/home/you"] },
+  "github": { "command": "npx", "args": ["-y", "github:guanyy07/mcp-gatepost",
+    "proxy", "--policy", "/path/policy.json", "--server-name", "github",
+    "--audit", "/path/audit.jsonl", "--env-allow", "GITHUB_TOKEN",
+    "--", "npx", "-y", "server-github"] }
+} }
+```
+
+**Merge rules are fail-closed: a section can only narrow the top
+level, never widen it.** The top level is shared defaults *and a
+ceiling*, so a forgotten restriction in one section cannot silently
+relax what the top level forbids:
+
+| Field | Merge |
+|---|---|
+| `allowTools`, `allowMethods` | **Intersection.** A section entry the top level does not cover is a startup error naming the entry (add it to the top level if every server may use it), never silently dropped or silently allowed. Set on one side only: that side applies. |
+| `denyTools`, `confirmTools`, `denyArgPatterns`, `redactKeys` | **Union.** Adding a section list can never drop a top-level denial, confirmation, argument pattern, or redaction. |
+| `argConstraints`, `limits` | **Concatenated** — both sides' rules apply, stricter outcome wins per call. |
+| `pinnedTools` | Merged per tool; the same tool pinned to different fingerprints at top level vs section is a startup error. `pinnedToolsListHash` likewise must agree. Put each server's pins in its section (from `fingerprint`, below). |
+| `onToolDrift` | Stricter side wins (`"deny"` beats `"warn"`). |
+| `responseInspection` | Whichever side sets it. Setting it in **both** places is a startup error — merging could silently drop per-tool rules/patterns, so gatepost refuses instead of guessing. Set it once: top level for all servers, or inside each section that needs it. |
+
+Selection is strict, because falling back to the shared defaults would
+apply the widest policy to the wrong server:
+
+- A policy with `servers` **requires** `--server-name` (proxy and
+  `check` alike); an unknown name refuses to start and lists the
+  defined names; naming a server for a flat policy is also an error.
+  Names match exactly (case-sensitive), must be non-empty and
+  unpadded. Sections cannot nest `servers`, and unknown fields inside
+  a section are rejected with their full path
+  (`servers.github.denyTools[1]`).
+- Duplicate keys anywhere in the policy file are rejected — JSON's
+  usual last-wins would let a duplicated `"github"` section silently
+  replace the first one.
+- Audit entries gain `"server": "<name>"` (inside the hash chain, and
+  carried into `audit-trace` as `response.server`) so several servers
+  can share one audit file. Without `--server-name` entries are
+  byte-for-byte what they were before.
+- The name is an operator-asserted label, not an authenticated
+  identity: whoever can edit the client config can pick another
+  section — same trust boundary as editing the policy file itself.
+
+Library: `resolvePolicy(policy, name)` returns the merged flat policy;
+the other entry points (`evaluateCall`, `isMethodAllowed`,
+`CallLimiter`, `inspectToolResult`) refuse an unresolved multi-server
+policy rather than evaluating the shared defaults alone.
+`runProxy({ policy, serverName })` resolves and tags audit entries;
+with a flat policy the name is a label only (the CLI requires a
+matching section).
 
 ### Call budgets & loop circuit breaker (`limits`)
 
@@ -324,10 +411,12 @@ is the point.
 ```bash
 mcp-gatepost init [path] [--force]
 mcp-gatepost check <policy.json> <call.json | -> [--audit audit.jsonl]
+                   [--server-name <name>]
 mcp-gatepost proxy --policy <policy.json> [--audit audit.jsonl]
                    [--shadow] [--confirm-mode deny|prompt|allow]
                    [--confirm-timeout <seconds>]
                    [--env-allow NAME[,NAME...]] [--env-minimal]
+                   [--server-name <name>]
                    -- <server command...>
 mcp-gatepost fingerprint <tools.json | ->
 mcp-gatepost audit-verify <audit.jsonl | ->
@@ -406,13 +495,19 @@ mcp-gatepost audit-trace <audit.jsonl | -> [--out trace.jsonl]
   warning goes to stderr). Run shadow for a few days, read the log, tune
   the policy/pins, then drop the flag to enforce. Shadow is **not**
   protection.
+- **`--server-name <name>`** selects a section from a multi-server
+  policy (`servers`, above) for `proxy` and `check`; required when the
+  policy has sections, and audit entries are tagged with the name.
 - **`fingerprint`** prints the `pinnedTools`/`pinnedToolsListHash` values
-  for a `tools/list` result (see Rug-pull detection above).
+  for a `tools/list` result (see Rug-pull detection above). It takes no
+  policy file: paste the pins at the top level, or into that server's
+  `servers` section.
 - **`audit-verify`** checks the audit hash chain (below); exit `1` names
   the first broken entry.
 - **`--audit <file>`** appends one redacted JSON line per gated call
   (plus `tools/list` drift events): `{v, ts, tool, decision, reasons,
-  args, prevHash, entryHash}` (file created mode `0600`). Entries are
+  args, prevHash, entryHash}` (file created mode `0600`; entries carry
+  `"server"` when `--server-name` was given). Entries are
   **hash-chained** — each `entryHash` covers the canonical entry and the
   previous hash — so edits/reordering are detectable with
   `audit-verify`. That is tamper-*evidence*, not tamper-proofing: whoever
@@ -451,7 +546,10 @@ const verdict = evaluateCall(policy, { tool: "read_file", args: { path: "a.ts" }
 `confirmer` for custom UIs), and the terminal confirmer from
 `mcp-gatepost/confirm`. Response inspection is available standalone as
 `inspectToolResult(policy, tool, result)` (findings, redacted result,
-block decision; input never mutated).
+block decision; input never mutated). Multi-server policies resolve
+with `resolvePolicy(policy, serverName)` (fail-closed merge, above),
+and `parsePolicyJson(text)` parses a policy file rejecting duplicate
+keys.
 
 ## Demo (reproducible)
 
@@ -478,7 +576,7 @@ current feature sets — check their docs.
 
 | | mcp-gatepost | Gateway / guardian-style MCP proxies | Server-side auth (OAuth/RBAC in the MCP server) | OS sandbox / container |
 |---|---|---|---|---|
-| Checkpoint | local stdio, between your client and one server | network gateway in front of remote servers | inside the server | process/filesystem boundary |
+| Checkpoint | local stdio, between your client and each server (one process per server) | network gateway in front of remote servers | inside the server | process/filesystem boundary |
 | Policy | allowlist + deny patterns + terminal confirm | centralized policy, multi-tenant controls | per-user scopes | syscall/FS restrictions |
 | Human confirm | terminal prompt per write call | varies (often approval workflows) | usually none per call | none |
 | Audit | local redacted JSONL | centralized logs | server logs | OS logs |
@@ -531,7 +629,10 @@ laptop).
 - Confirmation needs a controlling terminal. Several proxied servers
   sharing one terminal will contend for it; prompts from different
   gatepost processes are not coordinated.
-- stdio transport only; no HTTP/SSE proxying.
+- stdio transport only; no HTTP/SSE proxying. Several servers means
+  several gatepost processes sharing one policy file (`servers` +
+  `--server-name`); the name is an operator-asserted label, not an
+  authenticated identity.
 
 What it does enforce: fail-closed parsing (unparseable, oversized, or
 non-object-argument messages are dropped/refused, never forwarded), batch
@@ -544,7 +645,7 @@ signal/EOF forwarding so servers don't orphan.
 ## Roadmap
 
 - [x] Method allowlist beyond `tools/call` (`allowMethods` in the policy)
-- [ ] Per-server policies when proxying several servers
+- [x] Per-server policies when proxying several servers (`servers` sections + `--server-name`)
 - [x] Response/output inspection and redaction (`responseInspection` in the policy)
 - [x] Environment allowlist for the server child (`--env-allow`/`--env-minimal`)
 - [ ] Out-of-band confirmation (webhook / OS dialog) for GUI clients

@@ -1,0 +1,89 @@
+{
+    "allowMethods": [
+        "initialize",
+        "notifications/initialized",
+        "ping",
+        "tools/list",
+        "tools/call",
+        "resources/list",
+        "resources/read"
+    ],
+    "allowTools": [
+        "read_*",
+        "list_*",
+        "search_*",
+        "get_*",
+        "directory_tree",
+        "write_file",
+        "edit_file",
+        "move_file",
+        "create_directory",
+        "create_issue",
+        "create_pull_request",
+        "merge_pull_request",
+        "add_issue_comment"
+    ],
+    "denyArgPatterns": [
+        "\\.env(?!\\.(example|sample|template|dist)($|[/\\\\\\s\"']))",
+        "id_(rsa|ed25519|ecdsa)(?!\\.pub($|[/\\\\\\s\"']))",
+        "\\.ssh[/\\\\]"
+    ],
+    "denyTools": [
+        "exec_*",
+        "delete_*"
+    ],
+    "responseInspection": {
+        "action": "redact"
+    },
+    "servers": {
+        "filesystem": {
+            "allowTools": [
+                "read_*",
+                "list_*",
+                "search_*",
+                "get_*",
+                "directory_tree",
+                "write_file",
+                "edit_file",
+                "move_file",
+                "create_directory"
+            ],
+            "confirmTools": [
+                "write_file",
+                "edit_file",
+                "move_file",
+                "create_directory"
+            ]
+        },
+        "github": {
+            "allowMethods": [
+                "initialize",
+                "notifications/initialized",
+                "ping",
+                "tools/list",
+                "tools/call"
+            ],
+            "allowTools": [
+                "get_*",
+                "list_*",
+                "search_*",
+                "create_issue",
+                "create_pull_request",
+                "merge_pull_request",
+                "add_issue_comment"
+            ],
+            "confirmTools": [
+                "create_issue",
+                "create_pull_request",
+                "merge_pull_request",
+                "add_issue_comment"
+            ],
+            "limits": [
+                {
+                    "maxSessionCalls": 20,
+                    "tool": "create_*"
+                }
+            ]
+        }
+    }
+}

@@ -2,8 +2,8 @@ import { spawn, type ChildProcess } from "node:child_process";
 import type { Readable, Writable } from "node:stream";
 import {
   auditLog, CallLimiter, describeDrift, diffToolFingerprints, ensureAuditFile, evaluateCall,
-  fingerprintTools, hasDrift, inspectToolResult, isMethodAllowed,
-  responseActionFor, responseInspectionEnabled,
+  fingerprintTools, hasDrift, inspectToolResult, isMethodAllowed, resolvePolicy,
+  responseActionFor, responseInspectionEnabled, serverNameProblem,
   type McpToolDef, type Policy, type ResponseFinding, type ToolCall,
   type ToolsFingerprint, type Verdict,
 } from "./index.js";
@@ -12,7 +12,21 @@ import { createTtyConfirmer, type Confirmer } from "./confirm.js";
 export type ConfirmMode = "deny" | "allow" | "prompt";
 
 export interface ProxyOptions {
+  /**
+   * Policy to enforce. May carry per-server `servers` sections, in
+   * which case `serverName` must select one (merged fail-closed, see
+   * `resolvePolicy`); resolution failure refuses to start (exit 2,
+   * server never spawned) rather than enforcing the shared defaults.
+   */
   policy: Policy;
+  /**
+   * Name of the server being proxied. Selects the `servers.<name>`
+   * section when the policy has sections, and tags every audit entry
+   * with `server: <name>` so several proxied servers can share one
+   * audit file. With a flat policy (no sections) it is a label only —
+   * the CLI is stricter and requires a matching section.
+   */
+  serverName?: string;
   command: string;
   args?: string[];
   /** Forward everything; audit what would have been denied/confirmed. */
@@ -115,8 +129,25 @@ export function runProxy(opts: ProxyOptions): Promise<number> {
   }
   const confirmer = opts.confirmer ?? createTtyConfirmer({ timeoutMs: confirmTimeoutMs, log });
 
+  if (opts.serverName !== undefined) {
+    const problem = serverNameProblem(opts.serverName);
+    if (problem) { log(problem); return Promise.resolve(2); }
+  }
+  let policy: Policy;
+  try {
+    policy = opts.policy?.servers !== undefined
+      ? resolvePolicy(opts.policy, opts.serverName)
+      : opts.policy;
+  } catch (e) {
+    log(`invalid policy: ${(e as Error).message}`);
+    return Promise.resolve(2);
+  }
+  if (opts.serverName !== undefined)
+    log(`server "${opts.serverName}" selected; audit entries are tagged with this name`);
+  const serverAudit = opts.serverName !== undefined ? { server: opts.serverName } : {};
+
   const shadow = opts.shadow === true || opts.dryRun === true;
-  const limiter = new CallLimiter(opts.policy);
+  const limiter = new CallLimiter(policy);
   if (shadow) log("WARNING: shadow mode (--shadow/--dry-run) is on; policy is NOT enforced, would-deny calls and tool drift are only audited");
   if (confirmMode === "allow") log("WARNING: --confirm-mode allow; confirmTools will run without human confirmation");
   if (opts.auditPath) {
@@ -180,7 +211,7 @@ export function runProxy(opts: ProxyOptions): Promise<number> {
     // denied — the agent never adopts the mutated tools. Shadow mode and
     // onToolDrift:"warn" only log + audit.
     const driftMode: "deny" | "warn" =
-      opts.policy.onToolDrift ?? (opts.policy.pinnedTools || opts.policy.pinnedToolsListHash ? "deny" : "warn");
+      policy.onToolDrift ?? (policy.pinnedTools || policy.pinnedToolsListHash ? "deny" : "warn");
     let baseline: ToolsFingerprint | null = null;
     let driftBlocked: string | null = null;
     const pendingToolsList = new Set<string>();
@@ -193,7 +224,7 @@ export function runProxy(opts: ProxyOptions): Promise<number> {
       try {
         auditLog(opts.auditPath, { tool: "(tools/list)", args },
           { decision: "deny", reasons: [`tools/list drift: ${detail}`], redactedArgs: args },
-          { ...(shadow ? { dryRun: true, shadow: true } : {}), override: "tool-drift" });
+          { ...serverAudit, ...(shadow ? { dryRun: true, shadow: true } : {}), override: "tool-drift" });
       } catch (e) { log(`cannot write audit log "${opts.auditPath}": ${(e as Error).message}`); }
     };
     /**
@@ -228,10 +259,10 @@ export function runProxy(opts: ProxyOptions): Promise<number> {
       const result = (msg as { result?: { tools?: unknown } }).result;
       if (!Array.isArray(result?.tools)) return null;
       const fp = fingerprintTools(result.tools as McpToolDef[]);
-      const pinned = opts.policy.pinnedTools;
+      const pinned = policy.pinnedTools;
       const expected = pinned ?? baseline?.tools;
-      if (!expected && !opts.policy.pinnedToolsListHash) { baseline = fp; return null; }
-      const drift = diffToolFingerprints(expected ?? {}, fp, opts.policy.pinnedToolsListHash);
+      if (!expected && !policy.pinnedToolsListHash) { baseline = fp; return null; }
+      const drift = diffToolFingerprints(expected ?? {}, fp, policy.pinnedToolsListHash);
       // With only a list-hash pin, per-tool diffs are meaningless noise.
       if (!pinned && !baseline) { drift.added = []; drift.removed = []; drift.changed = []; }
       if (!hasDrift(drift)) { baseline = fp; return null; }
@@ -252,7 +283,7 @@ export function runProxy(opts: ProxyOptions): Promise<number> {
     // matching result can be inspected under that tool's rule. JSON-RPC
     // error responses are never rewritten. Findings audit rule names
     // and counts only — never the matched text.
-    const inspectionOn = responseInspectionEnabled(opts.policy);
+    const inspectionOn = responseInspectionEnabled(policy);
     const pendingToolCalls = new Map<string, string[]>();
     const registerToolCall = (msg: JsonRpcMessage, tool: string): void => {
       if (!inspectionOn || !hasId(msg)) return;
@@ -275,7 +306,7 @@ export function runProxy(opts: ProxyOptions): Promise<number> {
       if (!inspectionOn || shadow) return false;
       for (const queue of pendingToolCalls.values())
         for (const tool of queue) {
-          const action = responseActionFor(opts.policy, tool);
+          const action = responseActionFor(policy, tool);
           if (action === "redact" || action === "block") return true;
         }
       return false;
@@ -289,7 +320,7 @@ export function runProxy(opts: ProxyOptions): Promise<number> {
       try {
         auditLog(opts.auditPath, { tool, args },
           { decision, reasons, redactedArgs: args },
-          { ...(shadow ? { dryRun: true, shadow: true } : {}), override,
+          { ...serverAudit, ...(shadow ? { dryRun: true, shadow: true } : {}), override,
             ...(findings.length ? { findings } : {}) });
         return true;
       } catch (e) {
@@ -300,7 +331,7 @@ export function runProxy(opts: ProxyOptions): Promise<number> {
     /** Replacement line for an inspected tools/call result, or null. */
     const inspectToolResponse = (msg: JsonRpcMessage, tool: string): Buffer | null => {
       if (!inspectionOn || msg.error !== undefined || !("result" in msg)) return null;
-      const inspected = inspectToolResult(opts.policy, tool, msg.result);
+      const inspected = inspectToolResult(policy, tool, msg.result);
       if (!inspected.findings.length && !inspected.errors.length &&
           !inspected.scanTruncated) return null;
       const reasons = [
@@ -506,7 +537,7 @@ export function runProxy(opts: ProxyOptions): Promise<number> {
       if (!opts.auditPath) return true;
       try {
         auditLog(opts.auditPath, call, verdict,
-          { ...(shadow ? { dryRun: true, shadow: true } : {}),
+          { ...serverAudit, ...(shadow ? { dryRun: true, shadow: true } : {}),
             ...(override ? { override } : {}),
             ...(findings?.length ? { findings } : {}) });
         return true;
@@ -524,8 +555,8 @@ export function runProxy(opts: ProxyOptions): Promise<number> {
       // server-initiated requests and always pass. A non-string method
       // is malformed; with an allowlist set it fails closed instead of
       // being forwarded for a lenient server to interpret.
-      if (opts.policy.allowMethods !== undefined && msg.method !== undefined &&
-          (typeof msg.method !== "string" || !isMethodAllowed(opts.policy, msg.method))) {
+      if (policy.allowMethods !== undefined && msg.method !== undefined &&
+          (typeof msg.method !== "string" || !isMethodAllowed(policy, msg.method))) {
         const method = typeof msg.method === "string" ? msg.method : "(invalid)";
         const reasons = [`method "${method}" is not on the allowMethods allowlist (least privilege)`];
         const verdict: Verdict = { decision: "deny", reasons, redactedArgs: {} };
@@ -549,7 +580,7 @@ export function runProxy(opts: ProxyOptions): Promise<number> {
         const rawArgs0 = isPlainObject(msg.params?.arguments) ? msg.params.arguments : {};
         const verdict: Verdict = { decision: "deny",
           reasons: [`tools/list drift (${driftBlocked}); calls denied until the server is re-pinned or restarted`],
-          redactedArgs: evaluateCall({ redactKeys: opts.policy.redactKeys }, { tool: name0, args: rawArgs0 }).redactedArgs };
+          redactedArgs: evaluateCall({ redactKeys: policy.redactKeys }, { tool: name0, args: rawArgs0 }).redactedArgs };
         const audited = audit({ tool: name0, args: rawArgs0 }, verdict, "tool-drift");
         rpcError(msg, ERR_TOOL_DRIFT,
           `mcp-gatepost: tool call denied: ${verdict.reasons[0]}`,
@@ -563,7 +594,7 @@ export function runProxy(opts: ProxyOptions): Promise<number> {
         const verdict: Verdict = {
           decision: "deny",
           reasons: [message],
-          redactedArgs: evaluateCall({ redactKeys: opts.policy.redactKeys }, { tool, args }).redactedArgs,
+          redactedArgs: evaluateCall({ redactKeys: policy.redactKeys }, { tool, args }).redactedArgs,
         };
         const audited = audit({ tool, args }, verdict, "malformed-request");
         rpcError(msg, -32602, `mcp-gatepost: ${message}`,
@@ -582,7 +613,7 @@ export function runProxy(opts: ProxyOptions): Promise<number> {
         return;
       }
       const call: ToolCall = { tool: name, args: isPlainObject(rawArgs) ? rawArgs : {} };
-      const verdict = evaluateCall(opts.policy, call);
+      const verdict = evaluateCall(policy, call);
 
       if (shadow) {
         // Count forwarded calls against budgets too, so shadow audit

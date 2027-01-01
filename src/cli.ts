@@ -2,7 +2,8 @@
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import {
   auditLog, auditToTraceJsonl, ensureAuditFile, evaluateCall, fingerprintTools,
-  parseAuditLog, validatePolicy, verifyAuditChain, PolicyError, EXAMPLE_POLICY,
+  parseAuditLog, parsePolicyJson, resolvePolicy, validatePolicy, verifyAuditChain,
+  PolicyError, EXAMPLE_POLICY,
   type McpToolDef, type Policy, type ToolCall,
 } from "./index.js";
 import { runProxy } from "./proxy.js";
@@ -15,6 +16,7 @@ Usage:
       Write an example policy (default: mcp-gatepost.policy.json).
 
   mcp-gatepost check <policy.json> <call.json | -> [--audit audit.jsonl]
+                   [--server-name <name>]
       Evaluate one call: {"tool":"read_file","args":{"path":"src/a.ts"}}
       Use "-" to read the call JSON from stdin.
       Exit codes: 0 allow, 1 deny, 3 confirm, 2 usage/policy error.
@@ -39,6 +41,11 @@ Usage:
                                 secrets are NOT inherited. Without it the
                                 child inherits the full environment.
         --env-minimal           baseline-only child environment
+        --server-name <name>    select this server's section from a
+                                multi-server policy ("servers": {...}).
+                                Required when the policy has sections;
+                                unknown names refuse to start. Audit
+                                entries are tagged with the name.
       Policy fields beyond the tool allowlist (see README): limits
       (call budgets), allowMethods, argConstraints, pinnedTools
       (rug-pull fingerprints), and responseInspection — inspect
@@ -49,8 +56,9 @@ Usage:
       Fingerprint a tools/list result ({"tools":[...]}, a bare array, or a
       JSON-RPC response). Prints {"hash", "tools"} — paste "tools" into the
       policy as pinnedTools (and/or "hash" as pinnedToolsListHash) so the
-      proxy refuses a rug-pulled tool list. Re-run and re-pin deliberately
-      when a server legitimately updates its tools.
+      proxy refuses a rug-pulled tool list — at the top level, or inside
+      that server's "servers" section for a multi-server policy. Re-run
+      and re-pin deliberately when a server legitimately updates its tools.
 
   mcp-gatepost audit-verify <audit.jsonl | ->
       Verify the audit log hash chain. Exit 0 intact, 1 broken (prints the
@@ -70,18 +78,33 @@ function fail(message: string): never {
   process.exit(2);
 }
 
-function loadPolicy(path: string): Policy {
+/**
+ * Load, validate and (when the policy has `servers` sections or a
+ * name was given) resolve a policy file. Selection is strict: a
+ * multi-server policy without --server-name, an unknown name, or a
+ * name for a flat policy all refuse to start instead of silently
+ * applying the shared defaults to the wrong server.
+ */
+function loadPolicy(path: string, serverName?: string): Policy {
   let raw: string;
   try { raw = readFileSync(path, "utf8"); }
   catch (e) { fail(`cannot read policy file "${path}": ${(e as Error).message}`); }
-  let parsed: unknown;
-  try { parsed = JSON.parse(raw!); }
-  catch (e) { fail(`policy file "${path}" is not valid JSON: ${(e as Error).message}`); }
-  try { return validatePolicy(parsed); }
-  catch (e) {
+  try {
+    const policy = validatePolicy(parsePolicyJson(raw!));
+    return policy.servers !== undefined || serverName !== undefined
+      ? resolvePolicy(policy, serverName)
+      : policy;
+  } catch (e) {
     if (e instanceof PolicyError) fail(`${path}: ${e.message}`);
     throw e;
   }
+}
+
+/** flagValue, but a repeated flag is an error instead of first-wins. */
+function singleFlagValue(args: string[], flag: string): string | undefined {
+  if (args.filter((a) => a === flag).length > 1)
+    fail(`${flag} may be given only once`);
+  return flagValue(args, flag);
 }
 
 function flagValue(args: string[], flag: string): string | undefined {
@@ -118,13 +141,14 @@ async function main(): Promise<void> {
 
   if (cmd === "check") {
     const [, policyPath, callPath] = args;
-    if (!policyPath || !callPath) fail("usage: mcp-gatepost check <policy.json> <call.json | -> [--audit audit.jsonl]");
+    if (!policyPath || !callPath) fail("usage: mcp-gatepost check <policy.json> <call.json | -> [--audit audit.jsonl] [--server-name <name>]");
     // Strict: a typo'd flag must not be silently ignored.
     for (let i = 3; i < args.length; i++) {
-      if (args[i] === "--audit") { i++; continue; }
-      fail(`unknown check argument "${args[i]}" (usage: check <policy.json> <call.json | -> [--audit audit.jsonl])`);
+      if (args[i] === "--audit" || args[i] === "--server-name") { i++; continue; }
+      fail(`unknown check argument "${args[i]}" (usage: check <policy.json> <call.json | -> [--audit audit.jsonl] [--server-name <name>])`);
     }
-    const policy = loadPolicy(policyPath);
+    const serverName = singleFlagValue(args, "--server-name");
+    const policy = loadPolicy(policyPath, serverName);
     let rawCall: string;
     if (callPath === "-") {
       rawCall = readFileSync(0, "utf8");
@@ -145,7 +169,7 @@ async function main(): Promise<void> {
     const verdict = evaluateCall(policy, call!);
     const auditPath = flagValue(args, "--audit");
     if (auditPath) {
-      try { auditLog(auditPath, call!, verdict); }
+      try { auditLog(auditPath, call!, verdict, serverName ? { server: serverName } : {}); }
       catch (e) { fail(`cannot write audit log "${auditPath}": ${(e as Error).message}`); }
     }
     console.log(JSON.stringify(verdict, null, 2));
@@ -171,7 +195,7 @@ async function main(): Promise<void> {
         (!Number.isFinite(confirmTimeoutMs) || confirmTimeoutMs <= 0 || confirmTimeoutMs > 600_000)) {
       fail(`--confirm-timeout must be a number of seconds in (0, 600], got "${timeoutRaw}"`);
     }
-    const known = new Set(["--policy", "--audit", "--confirm-mode", "--confirm-timeout", "--dry-run", "--shadow", "--env-allow", "--env-minimal"]);
+    const known = new Set(["--policy", "--audit", "--confirm-mode", "--confirm-timeout", "--dry-run", "--shadow", "--env-allow", "--env-minimal", "--server-name"]);
     for (const a of opts) {
       if (a.startsWith("--") && !known.has(a)) fail(`unknown proxy option "${a}" (see --help)`);
     }
@@ -188,9 +212,11 @@ async function main(): Promise<void> {
       }
       envRestricted = true;
     }
-    const policy = loadPolicy(policyPath!);
+    const serverName = singleFlagValue(opts, "--server-name");
+    const policy = loadPolicy(policyPath!, serverName);
     const code = await runProxy({
       policy,
+      serverName,
       command: serverCmd[0],
       args: serverCmd.slice(1),
       shadow: opts.includes("--shadow") || opts.includes("--dry-run"),

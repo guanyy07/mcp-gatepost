@@ -5,6 +5,32 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [1.1.0] - Unreleased (npm publish pending Trusted Publishing setup; npm latest is 1.0.0)
 
+- Per-server policies: one policy file can govern several servers via
+  top-level `servers: { "<name>": { ...policy fields } }` sections;
+  each proxy process selects its section with `--server-name <name>`
+  (`check` too). The merge is fail-closed — the top level is shared
+  defaults *and a ceiling* a section can only narrow:
+  `allowTools`/`allowMethods` intersect (a section entry the top
+  level does not cover is a startup error, never silently dropped or
+  allowed), `denyTools`/`confirmTools`/`denyArgPatterns`/`redactKeys`
+  union (a section list can never drop a top-level restriction),
+  `argConstraints`/`limits` concatenate, `pinnedTools` merge per tool
+  (conflicting fingerprints are an error), `onToolDrift` takes the
+  stricter side, and `responseInspection` set in both places is
+  refused rather than merged lossily. Selection is strict: a policy
+  with sections requires a name, unknown names refuse to start
+  (server never spawned), and naming a server for a flat policy is an
+  error — no silent fallback to the widest defaults. Audit entries
+  gain `server: "<name>"` inside the hash chain (carried into
+  `audit-trace` as `response.server`) so servers can share one audit
+  file; without `--server-name`, policies and audit entries are
+  unchanged. Policy files are now parsed rejecting duplicate JSON
+  keys anywhere (last-wins could silently replace a section).
+  Library: `resolvePolicy(policy, name)`, `parsePolicyJson`,
+  `serverNameProblem`, `runProxy({ serverName })`; `evaluateCall` and
+  friends refuse an unresolved multi-server policy. Example:
+  `examples/policy.multi-server.json`.
+
 - Response/output inspection: policy field `responseInspection`
   (`true` for defaults, or an object) inspects `tools/call` results
   before the client sees them — `content[].text`, resource text,

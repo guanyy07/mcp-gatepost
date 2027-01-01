@@ -85,7 +85,22 @@ export interface Policy {
    * every other shadow decision.
    */
   responseInspection?: boolean | ResponseInspection;
+  /**
+   * Per-server policy sections, for proxying several servers from one
+   * policy file (one gatepost process per server, each started with
+   * `--server-name <name>` / `resolvePolicy(policy, name)`). The top
+   * level is shared defaults *and a ceiling*: a section can only
+   * narrow it, never widen it (see `resolvePolicy` for the merge
+   * rules). When `servers` is present a server must be selected —
+   * evaluating the top level alone would silently skip the section's
+   * restrictions, so the library entry points refuse an unresolved
+   * policy. Sections cannot nest `servers`.
+   */
+  servers?: Record<string, ServerPolicy>;
 }
+
+/** One `servers.<name>` section: every policy field except `servers`. */
+export type ServerPolicy = Omit<Policy, "servers">;
 
 /** What to do when response inspection finds something. */
 export type ResponseAction =
@@ -201,10 +216,12 @@ const POLICY_KEYS = ["allowTools", "denyTools", "confirmTools", "redactKeys", "d
 const GLOB_KEYS = new Set(["allowTools", "denyTools", "confirmTools", "allowMethods"]);
 
 /**
- * Validate untrusted policy JSON. Throws PolicyError listing every problem
- * (with paths like `denyTools[1]`) so users can fix the file in one pass.
+ * Validate one flat policy object (the top level without `servers`, or
+ * one `servers.<name>` section). `allowServersKey` only widens the
+ * known-keys list in unknown-key messages at the top level, where
+ * `servers` itself is legal; inside a section it stays unknown.
  */
-export function validatePolicy(input: unknown): Policy {
+function validateFlatPolicy(input: unknown, allowServersKey = false): Policy {
   const problems: string[] = [];
   if (!input || typeof input !== "object" || Array.isArray(input)) {
     throw new PolicyError(["policy must be a JSON object, e.g. { \"allowTools\": [\"read_file\"] }"]);
@@ -212,7 +229,7 @@ export function validatePolicy(input: unknown): Policy {
   const obj = input as Record<string, unknown>;
   for (const key of Object.keys(obj)) {
     if (!(POLICY_KEYS as readonly string[]).includes(key)) {
-      problems.push(`unknown key "${key}" (known keys: ${POLICY_KEYS.join(", ")}) — typo?`);
+      problems.push(`unknown key "${key}" (known keys: ${POLICY_KEYS.join(", ")}${allowServersKey ? ", servers" : ""}) — typo?`);
     }
   }
   for (const key of POLICY_KEYS) {
@@ -474,6 +491,348 @@ export function validatePolicy(input: unknown): Policy {
   return obj as Policy;
 }
 
+const isPlainObjectValue = (v: unknown): v is Record<string, unknown> =>
+  !!v && typeof v === "object" && !Array.isArray(v);
+
+/**
+ * Why a server name is unusable, or null when it is fine. Names are
+ * operator-chosen labels (they end up in audit entries and stderr), so
+ * they must be non-empty, unpadded, bounded, and free of control or
+ * bidi/format characters that could spoof a log line. Matching is
+ * exact and case-sensitive, like tool names.
+ */
+export function serverNameProblem(name: unknown): string | null {
+  if (typeof name !== "string" || name.trim() === "" || name !== name.trim() ||
+      name.startsWith("-") || name.length > 128 ||
+      /[\u0000-\u001f\u007f\u200b-\u200f\u202a-\u202e\u2066-\u2069\ufeff]/.test(name))
+    return `invalid server name ${JSON.stringify(name)}: names must be non-empty, ` +
+      `not start with "-", without leading/trailing whitespace or control ` +
+      `characters, at most 128 characters`;
+  return null;
+}
+
+/** `servers.github` for simple names, `servers["my server"]` otherwise. */
+function serverDisplay(name: string): string {
+  return /^[A-Za-z0-9_-]+$/.test(name) ? `servers.${name}` : `servers[${JSON.stringify(name)}]`;
+}
+
+/** Prefix a flat-policy problem with its section path. */
+function prefixSectionProblem(display: string, problem: string): string {
+  for (const key of POLICY_KEYS)
+    if (problem === key || problem.startsWith(`${key}[`) ||
+        problem.startsWith(`${key}.`) || problem.startsWith(`${key} `))
+      return `${display}.${problem}`;
+  return `${display}: ${problem}`;
+}
+
+/**
+ * Is every name `section` pattern matches also matched by `top`?
+ * Patterns are exact names or a single trailing `*` glob, so a section
+ * glob is covered only by a top glob whose prefix is a prefix of it,
+ * and a section exact name by a matching top pattern.
+ */
+function patternCovers(top: string, section: string): boolean {
+  if (top.endsWith("*")) {
+    const prefix = top.slice(0, -1);
+    return (section.endsWith("*") ? section.slice(0, -1) : section).startsWith(prefix);
+  }
+  return !section.endsWith("*") && top === section;
+}
+
+const isStringArray = (v: unknown): v is string[] =>
+  Array.isArray(v) && v.every((e) => typeof e === "string");
+
+/**
+ * Validate untrusted policy JSON, including any `servers` sections.
+ * Throws PolicyError listing every problem (with paths like
+ * `denyTools[1]` or `servers.github.denyTools[1]`) so users can fix
+ * the file in one pass. Cross-field rules between the top level and a
+ * section are checked here too, so a policy that validates can always
+ * be resolved for any of its servers:
+ * - a section's `allowTools`/`allowMethods` entries must be covered
+ *   by the top-level list when one is set (top level is a ceiling;
+ *   silently intersecting away an entry would hide the mistake);
+ * - `pinnedTools` for the same tool and `pinnedToolsListHash` must
+ *   not disagree between top level and section;
+ * - `responseInspection` may be set at the top level or per-server,
+ *   not both (merging could silently drop per-tool rules/patterns).
+ */
+export function validatePolicy(input: unknown): Policy {
+  if (!isPlainObjectValue(input)) {
+    throw new PolicyError(["policy must be a JSON object, e.g. { \"allowTools\": [\"read_file\"] }"]);
+  }
+  const { servers, ...top } = input;
+  const problems: string[] = [];
+  try { validateFlatPolicy(top, true); }
+  catch (e) {
+    if (e instanceof PolicyError) problems.push(...e.problems);
+    else throw e;
+  }
+  if (servers !== undefined) {
+    if (!isPlainObjectValue(servers)) {
+      problems.push(
+        `servers must be an object mapping server name -> policy fields, ` +
+        `e.g. { "servers": { "github": { "allowTools": ["get_*"] } } }`);
+    } else if (Object.keys(servers).length === 0) {
+      problems.push("servers must not be empty (remove it, or add a named section)");
+    } else {
+      for (const [name, section] of Object.entries(servers)) {
+        const display = serverDisplay(name);
+        const nameProblem = serverNameProblem(name);
+        if (nameProblem) problems.push(`servers: ${nameProblem}`);
+        if (!isPlainObjectValue(section)) {
+          problems.push(`${display} must be an object of policy fields, e.g. { "allowTools": ["get_*"] }`);
+          continue;
+        }
+        const { servers: nested, ...fields } = section;
+        if (nested !== undefined)
+          problems.push(`${display}.servers: nested per-server sections are not allowed`);
+        try { validateFlatPolicy(fields); }
+        catch (e) {
+          if (e instanceof PolicyError)
+            problems.push(...e.problems.map((p) => prefixSectionProblem(display, p)));
+          else throw e;
+        }
+        for (const key of ["allowTools", "allowMethods"] as const) {
+          if (!isStringArray(top[key]) || !isStringArray(fields[key])) continue;
+          for (const entry of fields[key])
+            if (!top[key].some((t) => patternCovers(t, entry)))
+              problems.push(
+                `${display}.${key} entry ${JSON.stringify(entry)} is not covered by ` +
+                `top-level ${key} (${top[key].map((t) => JSON.stringify(t)).join(", ") || "empty"}): ` +
+                `the top level is a ceiling a section can only narrow — add the entry ` +
+                `to the top level if every server may use it, or remove it from the section`);
+        }
+        if (isPlainObjectValue(top.pinnedTools) && isPlainObjectValue(fields.pinnedTools))
+          for (const [tool, hash] of Object.entries(fields.pinnedTools))
+            if (typeof hash === "string" && typeof top.pinnedTools[tool] === "string" &&
+                top.pinnedTools[tool] !== hash)
+              problems.push(
+                `${display}.pinnedTools[${JSON.stringify(tool)}] conflicts with top-level ` +
+                `pinnedTools[${JSON.stringify(tool)}] (different fingerprints; keep the pin in one place)`);
+        if (typeof top.pinnedToolsListHash === "string" &&
+            typeof fields.pinnedToolsListHash === "string" &&
+            top.pinnedToolsListHash !== fields.pinnedToolsListHash)
+          problems.push(
+            `${display}.pinnedToolsListHash conflicts with the top-level pinnedToolsListHash ` +
+            `(different fingerprints; keep the pin in one place)`);
+        if (top.responseInspection !== undefined && fields.responseInspection !== undefined)
+          problems.push(
+            `${display}.responseInspection: set responseInspection either at the top level ` +
+            `(all servers) or per-server, not both — merging the two could silently drop ` +
+            `per-tool rules or patterns, so gatepost refuses instead of guessing`);
+      }
+    }
+  }
+  if (problems.length) throw new PolicyError(problems);
+  return input as Policy;
+}
+
+/**
+ * Parse policy file text. Like JSON.parse, but duplicate object keys
+ * anywhere in the file are rejected: JSON.parse silently keeps the
+ * last value, so a duplicated `"github"` section (or `"allowTools"`)
+ * would silently replace the earlier one — exactly the kind of quiet
+ * policy change a checkpoint must not wave through. Throws
+ * PolicyError. (Library callers who parse JSON themselves cannot be
+ * protected from duplicates; use this for policy files.)
+ */
+export function parsePolicyJson(text: string): unknown {
+  let parsed: unknown;
+  try { parsed = JSON.parse(text); }
+  catch (e) { throw new PolicyError([`not valid JSON: ${(e as Error).message}`]); }
+  const duplicates = findDuplicateJsonKeys(text);
+  if (duplicates.length) throw new PolicyError(duplicates);
+  return parsed;
+}
+
+/**
+ * Scan (already-valid) JSON text for duplicate keys within any single
+ * object. Only structure is tracked; string tokens are decoded with
+ * JSON.parse so `"github"` and `"gith\u0075b"` collide as they should.
+ */
+function findDuplicateJsonKeys(text: string): string[] {
+  const problems: string[] = [];
+  interface Frame {
+    kind: "object" | "array";
+    path: string;
+    keys?: Set<string>;
+    pendingKey?: string;
+    index?: number;
+    /** object: next string is a key; array: unused. */
+    expectingKey?: boolean;
+  }
+  const stack: Frame[] = [];
+  const childPath = (frame: Frame): string => {
+    if (frame.kind === "array") return `${frame.path}[${frame.index}]`;
+    const key = frame.pendingKey ?? "";
+    return /^[A-Za-z0-9_-]+$/.test(key)
+      ? (frame.path ? `${frame.path}.${key}` : key)
+      : `${frame.path}[${JSON.stringify(key)}]`;
+  };
+  /** A value just completed inside the top frame. */
+  const completeValue = (): void => {
+    const top = stack[stack.length - 1];
+    if (!top) return;
+    if (top.kind === "array") top.index = (top.index ?? 0) + 1;
+    else { top.pendingKey = undefined; top.expectingKey = true; }
+  };
+  let i = 0;
+  while (i < text.length) {
+    const c = text[i];
+    if (c === " " || c === "\t" || c === "\n" || c === "\r" || c === ":" || c === ",") { i++; continue; }
+    if (c === "{") {
+      const parent = stack[stack.length - 1];
+      stack.push({ kind: "object", path: parent ? childPath(parent) : "",
+                   keys: new Set(), expectingKey: true });
+      i++; continue;
+    }
+    if (c === "[") {
+      const parent = stack[stack.length - 1];
+      stack.push({ kind: "array", path: parent ? childPath(parent) : "", index: 0 });
+      i++; continue;
+    }
+    if (c === "}" || c === "]") { stack.pop(); completeValue(); i++; continue; }
+    if (c === '"') {
+      let j = i + 1;
+      while (text[j] !== '"') { if (text[j] === "\\") j++; j++; }
+      const decoded = JSON.parse(text.slice(i, j + 1)) as string;
+      const top = stack[stack.length - 1];
+      if (top?.kind === "object" && top.expectingKey) {
+        if (top.keys!.has(decoded))
+          problems.push(
+            `duplicate key ${JSON.stringify(decoded)}${top.path ? ` at ${top.path}` : " at the top level"}: ` +
+            `JSON objects with duplicate keys are ambiguous (the last value would silently win)`);
+        top.keys!.add(decoded);
+        top.pendingKey = decoded;
+        top.expectingKey = false;
+      } else completeValue();
+      i = j + 1; continue;
+    }
+    // number / true / false / null: consume to the next delimiter.
+    while (i < text.length && !" \t\n\r,}]".includes(text[i])) i++;
+    completeValue();
+  }
+  return problems;
+}
+
+/** Intersection of two exact/trailing-`*` pattern lists. */
+function intersectPatterns(a: string[], b: string[]): string[] {
+  const out: string[] = [];
+  const push = (p: string) => { if (!out.includes(p)) out.push(p); };
+  for (const x of a) for (const y of b) {
+    if (patternCovers(x, y)) push(y);
+    else if (patternCovers(y, x)) push(x);
+    // Otherwise the patterns are disjoint or partially overlapping
+    // globs (read_f* vs read_*_file is not expressible here — only a
+    // single trailing * exists, so partial overlap means one prefix
+    // contains the other, which patternCovers already handled).
+  }
+  return out;
+}
+
+const clonePolicyValue = <T>(value: T): T =>
+  JSON.parse(JSON.stringify(value)) as T;
+
+/**
+ * Resolve the effective policy for one server: shared top-level
+ * defaults merged with that server's `servers.<name>` section. The
+ * merge is fail-closed — a section can only narrow the top level,
+ * never widen it, so a typo or a forgotten restriction in one section
+ * cannot silently relax what the top level forbids:
+ *
+ * - `allowTools` / `allowMethods`: intersection (the top level is a
+ *   ceiling; validation already rejects section entries it does not
+ *   cover, so the intersection is the section's list, checked again
+ *   here). Set on one side only: that side wins. `[]` stays `[]`
+ *   (deny everything).
+ * - `denyTools` / `confirmTools` / `denyArgPatterns` / `redactKeys`:
+ *   union — adding a section list can never drop a top-level denial,
+ *   confirmation, argument pattern, or redaction.
+ * - `argConstraints` / `limits`: concatenated — both sides' rules
+ *   apply, so the stricter outcome wins per call.
+ * - `pinnedTools`: merged per tool (conflicting hashes are a
+ *   validation error); `pinnedToolsListHash`: either side (a
+ *   disagreement is a validation error).
+ * - `onToolDrift`: the stricter side wins (`"deny"` beats `"warn"`).
+ * - `responseInspection`: whichever side sets it (setting both is a
+ *   validation error, never a silent merge).
+ *
+ * Selecting is strict, because falling back to the shared defaults
+ * would apply the widest policy to the wrong server: a policy with
+ * `servers` requires a name, an unknown name is an error, and naming
+ * a server for a policy without sections is an error. A policy
+ * without `servers` and no name resolves to itself, unchanged
+ * (backwards compatible). The result never carries `servers`, and
+ * neither input is mutated.
+ */
+export function resolvePolicy(policy: Policy, serverName?: string): Policy {
+  const validated = validatePolicy(policy);
+  if (serverName !== undefined) {
+    const problem = serverNameProblem(serverName);
+    if (problem) throw new PolicyError([problem]);
+  }
+  const servers = validated.servers;
+  if (!servers) {
+    if (serverName !== undefined)
+      throw new PolicyError([
+        `server ${JSON.stringify(serverName)} was selected but the policy defines no ` +
+        `"servers" sections (remove --server-name, or add a section for it)`]);
+    return validated;
+  }
+  const names = Object.keys(servers);
+  if (serverName === undefined)
+    throw new PolicyError([
+      `policy defines per-server sections (${names.map((n) => JSON.stringify(n)).join(", ")}); ` +
+      `select one with --server-name <name> (library: resolvePolicy(policy, name)) — ` +
+      `the top level alone is shared defaults, not a standalone policy`]);
+  if (!Object.prototype.hasOwnProperty.call(servers, serverName))
+    throw new PolicyError([
+      `unknown server ${JSON.stringify(serverName)} (policy defines: ` +
+      `${names.map((n) => JSON.stringify(n)).join(", ")}) — refusing to fall back to the shared defaults`]);
+  const { servers: _sections, ...top } = validated;
+  const section = servers[serverName];
+  const merged: Policy = {};
+  for (const key of ["allowTools", "allowMethods"] as const) {
+    if (top[key] !== undefined && section[key] !== undefined)
+      merged[key] = intersectPatterns(top[key], section[key]);
+    else if (top[key] !== undefined || section[key] !== undefined)
+      merged[key] = [...(section[key] ?? top[key]!)];
+  }
+  for (const key of ["denyTools", "confirmTools", "denyArgPatterns", "redactKeys"] as const) {
+    if (top[key] === undefined && section[key] === undefined) continue;
+    merged[key] = [...new Set([...(top[key] ?? []), ...(section[key] ?? [])])];
+  }
+  if (top.argConstraints !== undefined || section.argConstraints !== undefined)
+    merged.argConstraints = clonePolicyValue(
+      [...(top.argConstraints ?? []), ...(section.argConstraints ?? [])]);
+  if (top.limits !== undefined || section.limits !== undefined)
+    merged.limits = clonePolicyValue([...(top.limits ?? []), ...(section.limits ?? [])]);
+  if (top.pinnedTools !== undefined || section.pinnedTools !== undefined)
+    merged.pinnedTools = { ...top.pinnedTools, ...section.pinnedTools };
+  const listHash = section.pinnedToolsListHash ?? top.pinnedToolsListHash;
+  if (listHash !== undefined) merged.pinnedToolsListHash = listHash;
+  const drift = top.onToolDrift === "deny" || section.onToolDrift === "deny" ? "deny"
+    : top.onToolDrift ?? section.onToolDrift;
+  if (drift !== undefined) merged.onToolDrift = drift;
+  const inspection = section.responseInspection ?? top.responseInspection;
+  if (inspection !== undefined) merged.responseInspection = clonePolicyValue(inspection);
+  return validatePolicy(merged);
+}
+
+/**
+ * Refuse to evaluate an unresolved multi-server policy: using the
+ * shared top level alone would silently skip the selected server's
+ * restrictions. Callers resolve first (see `resolvePolicy`).
+ */
+function assertResolvedPolicy(policy: Policy): void {
+  if (policy && typeof policy === "object" && policy.servers !== undefined)
+    throw new PolicyError([
+      `policy has per-server "servers" sections; call resolvePolicy(policy, serverName) ` +
+      `first and pass the resolved policy (the shared defaults alone would silently ` +
+      `skip the per-server restrictions)`]);
+}
+
 /**
  * Heuristic catastrophic-backtracking detector for denyArgPatterns: a
  * quantified group whose body itself contains a quantifier ((a+)+,
@@ -529,6 +888,7 @@ const anyMatch = (patterns: string[] | undefined, tool: string): boolean =>
  * is case-sensitive, exact apart from a single trailing `*` glob.
  */
 export function isMethodAllowed(policy: Policy, method: string): boolean {
+  assertResolvedPolicy(policy);
   return policy.allowMethods === undefined || anyMatch(policy.allowMethods, method);
 }
 
@@ -933,6 +1293,7 @@ function checkArgConstraints(policy: Policy, call: ToolCall): string | null {
  * Note: a confirm tool must also pass the allowlist to reach step 4.
  */
 export function evaluateCall(policy: Policy, call: ToolCall): Verdict {
+  assertResolvedPolicy(policy);
   const reasons: string[] = [];
   const redactedArgs = redactArgs(call.args ?? {}, policy.redactKeys ?? []);
   if (anyMatch(policy.denyTools, call.tool)) {
@@ -986,6 +1347,10 @@ export interface AuditEntry {
   v?: 1;
   ts: string; tool: string; decision: Decision; reasons: string[];
   args: Record<string, unknown>;
+  /** Selected server name (`--server-name`), when one was given.
+   *  Absent on entries written without a server name (legacy logs and
+   *  single-server setups are unchanged). Part of the hash chain. */
+  server?: string;
   /** True when the proxy forwarded the call anyway (shadow/dry-run); decision is what *would* happen. */
   dryRun?: boolean;
   /** True in shadow mode (audit-only, nothing intercepted). Same run as dryRun. */
@@ -1075,7 +1440,7 @@ export function verifyAuditChain(entries: AuditEntry[]): number {
 
 export function auditLog(
   path: string, call: ToolCall, verdict: Verdict,
-  extra: Pick<AuditEntry, "dryRun" | "shadow" | "override" | "findings"> = {},
+  extra: Pick<AuditEntry, "dryRun" | "shadow" | "override" | "findings" | "server"> = {},
 ): AuditEntry {
   const base: Omit<AuditEntry, "entryHash"> = {
     v: 1, ts: new Date().toISOString(), tool: call.tool,
@@ -1223,6 +1588,8 @@ export interface GatepostTraceEvent {
     reasons: string[];
     dryRun?: boolean;
     override?: string;
+    /** Selected server name, when the audit entry carried one. */
+    server?: string;
   };
   status: "ok" | "error";
   durationMs: 0;
@@ -1266,6 +1633,7 @@ export function parseAuditLog(text: string): AuditEntry[] {
       ...(typeof e.prevHash === "string" ? { prevHash: e.prevHash } : {}),
       ...(typeof e.entryHash === "string" ? { entryHash: e.entryHash } : {}),
       ...(typeof e.override === "string" ? { override: e.override } : {}),
+      ...(typeof e.server === "string" ? { server: e.server } : {}),
       ...(Array.isArray(e.findings)
         ? { findings: e.findings.filter(
             (f): f is ResponseFinding => !!f && typeof f === "object" &&
@@ -1312,6 +1680,7 @@ export function auditToTrace(
         reasons: entry.reasons,
         ...(entry.dryRun ? { dryRun: true } : {}),
         ...(entry.override ? { override: entry.override } : {}),
+        ...(entry.server ? { server: entry.server } : {}),
       },
       // A denied / unapproved-confirm call did not run: error, not ok.
       status: forwarded ? "ok" : "error",
@@ -1367,6 +1736,7 @@ export class CallLimiter {
   private readonly states: LimitState[];
 
   constructor(policy: Policy) {
+    assertResolvedPolicy(policy);
     this.states = (policy.limits ?? []).map((limit) => ({
       limit, window: [], session: 0, repeats: new Map(),
     }));
@@ -1476,6 +1846,7 @@ interface EffectiveResponseRule {
 function effectiveResponseRule(
   policy: Policy, tool: string,
 ): EffectiveResponseRule | null {
+  assertResolvedPolicy(policy);
   const cfg = policy.responseInspection;
   if (cfg === undefined || cfg === false) return null;
   const global: ResponseInspection = cfg === true ? {} : cfg;
@@ -1495,6 +1866,7 @@ function effectiveResponseRule(
 /** Is response inspection enabled for at least some tool? (Proxy uses
  *  this to decide how much server output it may buffer for scanning.) */
 export function responseInspectionEnabled(policy: Policy): boolean {
+  assertResolvedPolicy(policy);
   const cfg = policy.responseInspection;
   if (cfg === undefined || cfg === false) return false;
   if (cfg === true) return true;
