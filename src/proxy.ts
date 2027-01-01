@@ -405,13 +405,19 @@ export function runProxy(opts: ProxyOptions): Promise<number> {
         namesInPage.add(t.name);
       }
       const traversal: ListTraversal = pending.traversal ?? {
-        tools: {}, pages: 0, seenCursors: new Set(), partial: pending.orphan,
-        driftAudited: false,
+        // Null-prototype: a tool named "__proto__" must be recorded,
+        // not swallowed by the prototype setter (see fingerprintTools).
+        tools: Object.create(null), pages: 0, seenCursors: new Set(),
+        partial: pending.orphan, driftAudited: false,
       };
       const pageFp = fingerprintTools(tools);
       let toolsOverflow = false;
       for (const [name, hash] of Object.entries(pageFp.tools)) {
-        if (name in traversal.tools) duplicates.add(name);
+        // Own-property check: "constructor" in {} is true via the
+        // prototype chain, which would refuse a first-seen tool with
+        // that name as a false duplicate and never record it.
+        if (Object.prototype.hasOwnProperty.call(traversal.tools, name))
+          duplicates.add(name);
         else if (Object.keys(traversal.tools).length < MAX_LIST_TOOLS)
           traversal.tools[name] = hash;
         else toolsOverflow = true;
@@ -438,10 +444,14 @@ export function runProxy(opts: ProxyOptions): Promise<number> {
       // Subset check for this page alone: added/changed are knowable
       // before the traversal completes; removed/hash are not.
       const pageDrift: ToolDrift | null = expected ? {
-        added: Object.keys(pageFp.tools).filter((n) => !(n in expected)).sort(),
+        // Own-property checks, as in diffToolFingerprints: inherited
+        // names ("constructor", …) are not pins.
+        added: Object.keys(pageFp.tools)
+          .filter((n) => !Object.prototype.hasOwnProperty.call(expected, n)).sort(),
         removed: [],
         changed: Object.keys(pageFp.tools)
-          .filter((n) => n in expected && expected[n] !== pageFp.tools[n]).sort(),
+          .filter((n) => Object.prototype.hasOwnProperty.call(expected, n) &&
+            expected[n] !== pageFp.tools[n]).sort(),
         hashChanged: false,
       } : null;
       const pageDetail = [

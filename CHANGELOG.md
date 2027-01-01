@@ -5,6 +5,24 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [1.1.0] - Unreleased (npm publish pending Trusted Publishing setup; npm latest is 1.0.0)
 
+- Fixed: prototype-named tools (`__proto__`, `constructor`,
+  `toString`, …) broke tool fingerprinting and drift detection.
+  Per-tool fingerprints were stored on a plain object, so assigning
+  `__proto__` hit the prototype setter and the tool vanished from
+  `fingerprintTools`, the list hash, and the proxy's assembled
+  traversal — a rug-pulling server could add a `__proto__` tool
+  (description and all) to a pinned `tools/list` without tripping
+  drift, and `mcp-gatepost fingerprint` silently omitted it from the
+  pins. Conversely, `in`-based membership tests saw inherited names
+  like `constructor` as already present, so a legitimately pinned
+  `constructor` tool was refused as a false duplicate (and never
+  recorded), and added/removed prototype-named tools were
+  misreported as changed. Fingerprint/traversal records are now
+  null-prototype and every membership test is own-property based, so
+  these names pin, page, and drift exactly like any other tool name.
+  No pin values change for lists without such names; a list that does
+  contain one now hashes over all of its tools, so re-pin it.
+
 - Paginated `tools/list` drift detection: MCP servers may paginate
   `tools/list` with opaque `cursor`/`nextCursor` tokens, but the proxy
   fingerprinted each page as if it were the complete list — so a

@@ -2058,7 +2058,11 @@ export function hashToolFingerprints(tools: Record<string, string>): string {
  * definition a client would adopt.
  */
 export function fingerprintTools(tools: McpToolDef[]): ToolsFingerprint {
-  const perTool: Record<string, string> = {};
+  // Null-prototype record: tool names are server-controlled, and on a
+  // plain object "__proto__" assignment is swallowed by the prototype
+  // setter — that tool would be invisible to the fingerprint, the list
+  // hash, and drift detection (a rug pull could add it undetected).
+  const perTool: Record<string, string> = Object.create(null);
   for (const t of tools) {
     if (!t || typeof t.name !== "string" || t.name === "") continue;
     perTool[t.name] = createHash("sha256")
@@ -2077,10 +2081,15 @@ export function diffToolFingerprints(
   actual: ToolsFingerprint,
   expectedListHash?: string,
 ): ToolDrift {
-  const added = Object.keys(actual.tools).filter((n) => !(n in expected)).sort();
-  const removed = Object.keys(expected).filter((n) => !(n in actual.tools)).sort();
+  // Own-property checks, never `in`: "constructor"/"toString"/… are
+  // inherited by every plain object, so `in` would call an added tool
+  // with such a name "changed" (or miss its removal) instead of added.
+  const has = (rec: Record<string, string>, n: string): boolean =>
+    Object.prototype.hasOwnProperty.call(rec, n);
+  const added = Object.keys(actual.tools).filter((n) => !has(expected, n)).sort();
+  const removed = Object.keys(expected).filter((n) => !has(actual.tools, n)).sort();
   const changed = Object.keys(expected)
-    .filter((n) => n in actual.tools && actual.tools[n] !== expected[n]).sort();
+    .filter((n) => has(actual.tools, n) && actual.tools[n] !== expected[n]).sort();
   return {
     added, removed, changed,
     hashChanged: expectedListHash !== undefined && expectedListHash !== actual.hash,

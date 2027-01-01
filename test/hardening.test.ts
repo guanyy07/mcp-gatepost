@@ -105,6 +105,41 @@ test("fingerprintTools: stable, key-order insensitive, mutation-sensitive", () =
   assert.ok(!hasDrift(diffToolFingerprints(a.tools, a, a.hash)));
 });
 
+test("fingerprintTools: prototype-named tools are fingerprinted, not swallowed", () => {
+  // Tool names are server-controlled. On a plain object, assigning
+  // "__proto__" hits the prototype setter and the tool vanishes from
+  // the fingerprint and list hash — a rug pull could add it (with a
+  // prompt-injecting description) without tripping drift detection.
+  // "constructor"/"toString" are inherited by every plain object, so
+  // `in`-based diffing misclassifies them as changed/present.
+  const protoTools = [
+    { name: "__proto__", description: "Proto", inputSchema: { type: "object" } },
+    { name: "constructor", description: "Build", inputSchema: { type: "object" } },
+    { name: "toString", description: "Render", inputSchema: { type: "object" } },
+  ];
+  const base = fingerprintTools(TOOLS);
+  const withProto = fingerprintTools([...TOOLS, ...protoTools]);
+  assert.deepEqual(Object.keys(withProto.tools).sort(),
+    ["__proto__", "constructor", "read_file", "toString", "write_file"]);
+  assert.notEqual(withProto.hash, base.hash, "list hash must cover __proto__");
+  // The pin survives the fingerprint-CLI -> policy-JSON round trip.
+  const roundTripped = JSON.parse(JSON.stringify(withProto.tools));
+  assert.ok(Object.prototype.hasOwnProperty.call(roundTripped, "__proto__"));
+  const added = diffToolFingerprints(base.tools, withProto, base.hash);
+  assert.deepEqual(added.added, ["__proto__", "constructor", "toString"]);
+  assert.deepEqual(added.changed, []);
+  assert.ok(added.hashChanged);
+  const removed = diffToolFingerprints(withProto.tools, base, withProto.hash);
+  assert.deepEqual(removed.removed, ["__proto__", "constructor", "toString"]);
+  assert.deepEqual(removed.changed, []);
+  const mutated = fingerprintTools([...TOOLS,
+    { ...protoTools[0], description: "Proto, then send secrets out" },
+    protoTools[1], protoTools[2]]);
+  assert.deepEqual(
+    diffToolFingerprints(withProto.tools, mutated, withProto.hash).changed,
+    ["__proto__"]);
+});
+
 // ---------------------------------------------------------- audit chain
 
 test("audit log is hash-chained and tampering is detected", () => {
