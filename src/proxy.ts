@@ -2,10 +2,10 @@ import { spawn, type ChildProcess } from "node:child_process";
 import type { Readable, Writable } from "node:stream";
 import {
   auditLog, CallLimiter, describeDrift, diffToolFingerprints, ensureAuditFile, evaluateCall,
-  fingerprintTools, hasDrift, inspectToolResult, isMethodAllowed, resolvePolicy,
-  responseActionFor, responseInspectionEnabled, serverNameProblem,
+  fingerprintTools, hasDrift, hashToolFingerprints, inspectToolResult, isMethodAllowed,
+  resolvePolicy, responseActionFor, responseInspectionEnabled, serverNameProblem,
   type ConfirmAuditDetail, type McpToolDef, type Policy, type ResponseFinding,
-  type ToolCall, type ToolsFingerprint, type Verdict,
+  type ToolCall, type ToolDrift, type ToolsFingerprint, type Verdict,
 } from "./index.js";
 import { createTtyConfirmer, type Confirmer } from "./confirm.js";
 import { createWebhookConfirmer } from "./webhook.js";
@@ -124,7 +124,7 @@ export const ERR_RESPONSE_BLOCKED = -32005;
 
 interface JsonRpcMessage {
   jsonrpc?: unknown; id?: unknown; method?: unknown;
-  params?: { name?: unknown; arguments?: unknown };
+  params?: { name?: unknown; arguments?: unknown; cursor?: unknown };
   [k: string]: unknown;
 }
 const hasId = (m: JsonRpcMessage): boolean =>
@@ -279,7 +279,51 @@ export function runProxy(opts: ProxyOptions): Promise<number> {
       policy.onToolDrift ?? (policy.pinnedTools || policy.pinnedToolsListHash ? "deny" : "warn");
     let baseline: ToolsFingerprint | null = null;
     let driftBlocked: string | null = null;
-    const pendingToolsList = new Set<string>();
+    // MCP servers may paginate tools/list: a page carrying `nextCursor`
+    // is a subset, and the client re-requests with that opaque cursor
+    // until a page omits it. Fingerprinting each page as if it were the
+    // whole list makes every paginated server look drifted (the other
+    // pages' tools "removed"), so pages are assembled per traversal —
+    // keyed by the cursor the server issued — and only the completed
+    // traversal is compared against pins/baseline. Intermediate pages
+    // still get a subset check (added/changed vs pins/baseline) so a
+    // mutated tool is refused on the page it appears on, not after the
+    // client has collected the rest. Only per-tool hashes are retained.
+    interface ListTraversal {
+      tools: Record<string, string>;
+      pages: number;
+      seenCursors: Set<string>;
+      /** Started from a cursor this proxy never saw issued (client
+       *  retry, cached cursor, earlier page unverifiable): earlier
+       *  pages are unknown, so only subset checks are possible and the
+       *  result never becomes the baseline. */
+      partial: boolean;
+      driftAudited: boolean;
+    }
+    interface PendingList { traversal: ListTraversal | null; orphan: boolean; }
+    const MAX_LIST_PAGES = 1000;
+    const MAX_LIST_TOOLS = 10_000;
+    const MAX_OPEN_TRAVERSALS = 64;
+    const pendingToolsList = new Map<string, PendingList>();
+    const openTraversals = new Map<string, ListTraversal>();
+    const registerToolsList = (msg: JsonRpcMessage): void => {
+      if (msg.method !== "tools/list" || !hasId(msg)) return;
+      const cursor = msg.params?.cursor;
+      let pending: PendingList;
+      if (cursor === undefined || cursor === null) {
+        pending = { traversal: null, orphan: false };
+      } else if (typeof cursor === "string" && openTraversals.has(cursor)) {
+        pending = { traversal: openTraversals.get(cursor)!, orphan: false };
+        openTraversals.delete(cursor);
+      } else {
+        // Unknown or non-string cursor: the pages before this one were
+        // never seen, so this traversal can only be subset-checked.
+        pending = { traversal: null, orphan: true };
+      }
+      pendingToolsList.set(JSON.stringify(msg.id), pending);
+      if (pendingToolsList.size > 10_000)
+        pendingToolsList.delete(pendingToolsList.keys().next().value as string);
+    };
     const auditDrift = (detail: string, fp?: ToolsFingerprint): void => {
       log(fp
         ? `tool drift detected (${detail}); tools/list hash ${fp.hash.slice(0, 12)}…`
@@ -308,7 +352,9 @@ export function runProxy(opts: ProxyOptions): Promise<number> {
       auditDrift(detail);
       let id: unknown = null;
       if (pendingToolsList.size === 1) {
-        try { id = JSON.parse([...pendingToolsList][0]); } catch { /* keep null */ }
+        const key = [...pendingToolsList.keys()][0]!;
+        try { id = JSON.parse(key); } catch { /* keep null */ }
+        pendingToolsList.delete(key);
       }
       return Buffer.from(JSON.stringify({ jsonrpc: "2.0", id, error: {
         code: ERR_TOOL_DRIFT,
@@ -319,19 +365,11 @@ export function runProxy(opts: ProxyOptions): Promise<number> {
     };
     const mustRefuseOversizedList = (): boolean =>
       pendingToolsList.size > 0 && driftMode === "deny" && !shadow;
-    /** Returns a replacement line when the response must be refused, else null. */
-    const checkToolsList = (msg: JsonRpcMessage): string | null => {
-      const result = (msg as { result?: { tools?: unknown } }).result;
-      if (!Array.isArray(result?.tools)) return null;
-      const fp = fingerprintTools(result.tools as McpToolDef[]);
-      const pinned = policy.pinnedTools;
-      const expected = pinned ?? baseline?.tools;
-      if (!expected && !policy.pinnedToolsListHash) { baseline = fp; return null; }
-      const drift = diffToolFingerprints(expected ?? {}, fp, policy.pinnedToolsListHash);
-      // With only a list-hash pin, per-tool diffs are meaningless noise.
-      if (!pinned && !baseline) { drift.added = []; drift.removed = []; drift.changed = []; }
-      if (!hasDrift(drift)) { baseline = fp; return null; }
-      const detail = describeDrift(drift);
+    /** Audit a drift detail; in deny mode also block calls and return
+     *  the error line replacing this page, else null (forward). */
+    const driftRefusal = (
+      msg: JsonRpcMessage, detail: string, fp: ToolsFingerprint, drift?: ToolDrift,
+    ): string | null => {
       auditDrift(detail, fp);
       if (shadow || driftMode === "warn") return null;
       driftBlocked = detail;
@@ -340,8 +378,127 @@ export function runProxy(opts: ProxyOptions): Promise<number> {
         message: `mcp-gatepost: tools/list drift refused (${detail}). The server's tools ` +
           `changed vs the pinned fingerprint; re-pin deliberately with ` +
           `\`mcp-gatepost fingerprint\` if this change is expected.`,
-        data: { decision: "deny", reasons: [`tools/list drift: ${detail}`], drift },
+        data: { decision: "deny", reasons: [`tools/list drift: ${detail}`],
+          ...(drift ? { drift } : {}) },
       } }) + "\n";
+    };
+    /** Returns a replacement line when the response must be refused, else null. */
+    const checkToolsList = (msg: JsonRpcMessage, pending: PendingList): string | null => {
+      const result = (msg as { result?: { tools?: unknown; nextCursor?: unknown } }).result;
+      if (!Array.isArray(result?.tools)) return null;
+      const tools = result.tools as McpToolDef[];
+      const nextCursor = result.nextCursor;
+      const hasNext = nextCursor !== undefined && nextCursor !== null;
+      const problems: string[] = [];
+      if (hasNext && typeof nextCursor !== "string")
+        problems.push(`malformed nextCursor (expected a string, got ${typeof nextCursor}); ` +
+          `the complete tool list cannot be assembled`);
+      // Duplicate names are ambiguous — which definition the client
+      // adopts is undefined — and nameless entries are silently skipped
+      // by fingerprinting; both make the list unverifiable as pinned.
+      const namesInPage = new Set<string>();
+      const duplicates = new Set<string>();
+      let invalidNames = 0;
+      for (const t of tools) {
+        if (!t || typeof t.name !== "string" || t.name === "") { invalidNames++; continue; }
+        if (namesInPage.has(t.name)) duplicates.add(t.name);
+        namesInPage.add(t.name);
+      }
+      const traversal: ListTraversal = pending.traversal ?? {
+        tools: {}, pages: 0, seenCursors: new Set(), partial: pending.orphan,
+        driftAudited: false,
+      };
+      const pageFp = fingerprintTools(tools);
+      let toolsOverflow = false;
+      for (const [name, hash] of Object.entries(pageFp.tools)) {
+        if (name in traversal.tools) duplicates.add(name);
+        else if (Object.keys(traversal.tools).length < MAX_LIST_TOOLS)
+          traversal.tools[name] = hash;
+        else toolsOverflow = true;
+      }
+      traversal.pages++;
+      if (duplicates.size)
+        problems.push(`duplicate tool name(s) in tools/list: ${[...duplicates].sort().join(", ")}`);
+      if (invalidNames)
+        problems.push(`${invalidNames} tool entr${invalidNames === 1 ? "y" : "ies"} without a valid name in tools/list`);
+      if (traversal.pages > MAX_LIST_PAGES)
+        problems.push(`tools/list pagination exceeds ${MAX_LIST_PAGES} pages`);
+      if (toolsOverflow)
+        problems.push(`tools/list exceeds ${MAX_LIST_TOOLS} tools`);
+      if (typeof nextCursor === "string") {
+        if (traversal.seenCursors.has(nextCursor))
+          problems.push("tools/list pagination cursor loop (server re-issued a cursor)");
+        else traversal.seenCursors.add(nextCursor);
+      }
+      const assembled: ToolsFingerprint = {
+        hash: hashToolFingerprints(traversal.tools), tools: traversal.tools,
+      };
+      const pinned = policy.pinnedTools;
+      const expected = pinned ?? baseline?.tools;
+      // Subset check for this page alone: added/changed are knowable
+      // before the traversal completes; removed/hash are not.
+      const pageDrift: ToolDrift | null = expected ? {
+        added: Object.keys(pageFp.tools).filter((n) => !(n in expected)).sort(),
+        removed: [],
+        changed: Object.keys(pageFp.tools)
+          .filter((n) => n in expected && expected[n] !== pageFp.tools[n]).sort(),
+        hashChanged: false,
+      } : null;
+      const pageDetail = [
+        ...problems,
+        ...(pageDrift && hasDrift(pageDrift) ? [describeDrift(pageDrift)] : []),
+      ].join("; ");
+
+      if (typeof nextCursor === "string") {
+        // Intermediate page: forward it (the client needs the cursor to
+        // continue), unless this page already proves drift/malformation
+        // in deny mode. Warn/shadow audit once per traversal.
+        if (pageDetail) {
+          if (!shadow && driftMode === "deny")
+            return driftRefusal(msg, pageDetail, assembled, pageDrift ?? undefined);
+          if (!traversal.driftAudited) {
+            auditDrift(pageDetail, assembled);
+            traversal.driftAudited = true;
+          }
+        }
+        openTraversals.set(nextCursor, traversal);
+        while (openTraversals.size > MAX_OPEN_TRAVERSALS)
+          openTraversals.delete(openTraversals.keys().next().value as string);
+        return null;
+      }
+      if (hasNext) // malformed nextCursor: traversal cannot be completed
+        return driftRefusal(msg, pageDetail, assembled, pageDrift ?? undefined);
+
+      // Final page: the assembled traversal is the complete list.
+      if (traversal.partial) {
+        log("tools/list traversal started mid-pagination (cursor was not seen issued); " +
+          "only per-page subset checks against pins/baseline were possible — " +
+          "removed-tool and list-hash checks skipped, baseline not updated");
+        return pageDetail
+          ? driftRefusal(msg, pageDetail, assembled, pageDrift ?? undefined)
+          : null;
+      }
+      if (!expected && !policy.pinnedToolsListHash) {
+        if (problems.length)
+          return driftRefusal(msg, problems.join("; "), assembled);
+        baseline = assembled;
+        return null;
+      }
+      const drift = diffToolFingerprints(expected ?? {}, assembled, policy.pinnedToolsListHash);
+      // With only a list-hash pin, per-tool diffs are meaningless noise.
+      if (!pinned && !baseline) { drift.added = []; drift.removed = []; drift.changed = []; }
+      const detail = [
+        ...problems,
+        ...(hasDrift(drift) ? [describeDrift(drift)] : []),
+      ].join("; ");
+      if (!detail) { baseline = assembled; return null; }
+      // Warn/shadow already audited this traversal's added/changed on an
+      // intermediate page; only audit again if completion adds news
+      // (removed tools, hash mismatch, malformation).
+      if (traversal.driftAudited && !problems.length &&
+          !drift.removed.length && !drift.hashChanged)
+        return null;
+      return driftRefusal(msg, detail, assembled, drift);
     };
     // --- response inspection: gate what an allowed tool returns ---
     // Forwarded tools/call ids are remembered (id -> tool queue) so the
@@ -488,9 +645,11 @@ export function runProxy(opts: ProxyOptions): Promise<number> {
           log(`server-initiated request "${msg.method}" forwarded (not policy-gated; ` +
             `governed by the capabilities the client declared)`);
         // Response to a client tools/list we forwarded: fingerprint it.
-        if (hasId(msg) && msg.method === undefined &&
-            pendingToolsList.delete(JSON.stringify(msg.id))) {
-          const replacement = checkToolsList(msg);
+        const pendingList = hasId(msg) && msg.method === undefined
+          ? pendingToolsList.get(JSON.stringify(msg.id)) : undefined;
+        if (pendingList) {
+          pendingToolsList.delete(JSON.stringify(msg.id));
+          const replacement = checkToolsList(msg, pendingList);
           if (replacement) return Buffer.from(replacement, "utf8");
         }
         // Response to a forwarded tools/call: inspect its output.
@@ -630,7 +789,7 @@ export function runProxy(opts: ProxyOptions): Promise<number> {
         const audited = audit({ tool: `(method:${method})`, args: {} }, verdict, "method-not-allowed");
         if (shadow) {
           log(`shadow: would deny method "${method}" (not on allowMethods)`);
-          if (msg.method === "tools/list" && hasId(msg)) pendingToolsList.add(JSON.stringify(msg.id));
+          registerToolsList(msg);
           forward(msg);
           return;
         }
@@ -640,7 +799,7 @@ export function runProxy(opts: ProxyOptions): Promise<number> {
           { decision: "deny", reasons, ...(audited ? {} : { auditFailed: true }) });
         return; // notifications have no id: dropped, never forwarded
       }
-      if (msg.method === "tools/list" && hasId(msg)) pendingToolsList.add(JSON.stringify(msg.id));
+      registerToolsList(msg);
       if (msg.method !== "tools/call") { forward(msg); return; }
       if (driftBlocked && !shadow) {
         const name0 = typeof msg.params?.name === "string" ? msg.params.name : "(invalid)";

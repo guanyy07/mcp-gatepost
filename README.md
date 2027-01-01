@@ -551,15 +551,27 @@ mcp-gatepost fingerprint tools.json
 Paste `tools` into the policy as `pinnedTools` (and/or `hash` as
 `pinnedToolsListHash`). Only `name` + `description` + `inputSchema` are
 hashed (canonical JSON, so key order and cosmetic fields don't churn the
-pin). The proxy fingerprints **every** `tools/list` response: added,
-removed, or changed tools are drift. With pins set, drift defaults to
-**deny** — the drifted list is replaced with a JSON-RPC error (`-32003`)
-so the agent never adopts it, later `tools/call`s are denied, and the
-event is audited (`override: "tool-drift"`). A `tools/list` response too
-large to fingerprint (>1 MiB) is likewise refused in deny mode —
-padding a description must not bypass the pins; `onToolDrift: "warn"`
-only logs/audits (and is the escape hatch for legitimately huge lists). Even without pins, a list that changes *mid-session* vs the
-first one seen is detected and audited. When a server legitimately
+pin). The proxy fingerprints **every** `tools/list` traversal: added,
+removed, or changed tools are drift. Servers that paginate
+`tools/list` (opaque `cursor`/`nextCursor`) are assembled page by page
+— each page is subset-checked against the pins as it arrives, so a
+mutated or added tool is refused on the page it appears on, and the
+completed traversal is compared in full (removed tools, list hash).
+Duplicate tool names, nameless entries, a malformed `nextCursor`, and
+cursor loops make a list unverifiable and are treated as drift; a
+traversal resumed from a cursor the proxy never saw issued can only be
+subset-checked (logged, and never taken as the baseline). For the same
+reason `fingerprint` refuses a single page carrying `nextCursor` —
+merge every page's `tools` first, or the pin covers only a subset.
+With pins set, drift defaults to **deny** — the drifted page/list is
+replaced with a JSON-RPC error (`-32003`) so the agent never adopts
+it, later `tools/call`s are denied, and the event is audited
+(`override: "tool-drift"`). A `tools/list` response too large to
+fingerprint (>1 MiB) is likewise refused in deny mode — padding a
+description must not bypass the pins; `onToolDrift: "warn"` only
+logs/audits (and is the escape hatch for legitimately huge lists).
+Even without pins, a list that changes *mid-session* vs the first
+complete one seen is detected and audited. When a server legitimately
 updates, re-run `fingerprint` and re-pin deliberately — that review step
 is the point.
 

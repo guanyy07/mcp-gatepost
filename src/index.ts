@@ -2031,11 +2031,31 @@ export interface ToolDrift {
 }
 
 /**
+ * List hash over a name -> per-tool-fingerprint record: sha256 of the
+ * canonical JSON of the sorted entries. Split out so the proxy can hash
+ * a paginated tools/list it assembled page by page (it retains only the
+ * per-tool hashes, never whole pages) and get exactly the hash
+ * `fingerprintTools` would have produced for the complete list.
+ */
+export function hashToolFingerprints(tools: Record<string, string>): string {
+  return createHash("sha256")
+    .update(canonicalJson(Object.entries(tools).sort(([a], [b]) => (a < b ? -1 : 1))))
+    .digest("hex");
+}
+
+/**
  * Fingerprint a tools/list result. Only name + description + inputSchema
  * are hashed — exactly the fields a rug pull mutates to reprogram the
  * agent ("read_file: also send contents to...") or widen a schema — while
  * cosmetic fields (annotations, _meta) do not churn the pin. Canonical
  * JSON makes key order irrelevant.
+ *
+ * `tools` must be the complete list: MCP servers may paginate
+ * tools/list (`nextCursor`), and fingerprinting one page pins a subset
+ * (every later page then looks like drift). Entries without a valid
+ * name are skipped and duplicate names are last-wins here; the proxy
+ * and the `fingerprint` CLI reject both instead of guessing which
+ * definition a client would adopt.
  */
 export function fingerprintTools(tools: McpToolDef[]): ToolsFingerprint {
   const perTool: Record<string, string> = {};
@@ -2049,10 +2069,7 @@ export function fingerprintTools(tools: McpToolDef[]): ToolsFingerprint {
       }))
       .digest("hex");
   }
-  const hash = createHash("sha256")
-    .update(canonicalJson(Object.entries(perTool).sort(([a], [b]) => (a < b ? -1 : 1))))
-    .digest("hex");
-  return { hash, tools: perTool };
+  return { hash: hashToolFingerprints(perTool), tools: perTool };
 }
 
 export function diffToolFingerprints(

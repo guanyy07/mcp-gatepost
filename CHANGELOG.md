@@ -5,6 +5,29 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [1.1.0] - Unreleased (npm publish pending Trusted Publishing setup; npm latest is 1.0.0)
 
+- Paginated `tools/list` drift detection: MCP servers may paginate
+  `tools/list` with opaque `cursor`/`nextCursor` tokens, but the proxy
+  fingerprinted each page as if it were the complete list — so a
+  legitimately paginating server with correct full-list pins had every
+  page refused as drift ("removed" tools that were simply on another
+  page), forcing `onToolDrift: "warn"` and weakening the rug-pull
+  check. Pages are now assembled per traversal (keyed by the issued
+  cursor; only per-tool hashes retained, bounded at 1000 pages /
+  10,000 tools): each intermediate page is subset-checked against the
+  pins/baseline so an added or mutated tool is refused on the page it
+  appears on, and the completed traversal is compared in full
+  (removed tools, `pinnedToolsListHash`). An empty-string cursor is a
+  valid continuation; duplicate tool names (within or across pages),
+  nameless entries, a non-string `nextCursor`, and cursor loops are
+  treated as drift (previously duplicates were silently last-wins).
+  A traversal resumed from a cursor the proxy never saw issued is
+  subset-checked only, logged, and never becomes the baseline. The
+  `fingerprint` CLI now refuses a single page carrying `nextCursor`
+  (and duplicate names) instead of silently pinning a subset — merge
+  every page's `tools` first. Library: `hashToolFingerprints(tools)`
+  hashes a name→fingerprint record exactly as `fingerprintTools`
+  hashes the complete list.
+
 - Policy lint: new `lint` CLI command (`mcp-gatepost lint
   <policy.json> [--server-name <name>] [--json] [--strict]`) statically
   checks a policy for legal-but-dangerous or self-contradictory

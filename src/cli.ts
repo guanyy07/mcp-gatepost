@@ -95,6 +95,8 @@ Usage:
       proxy refuses a rug-pulled tool list — at the top level, or inside
       that server's "servers" section for a multi-server policy. Re-run
       and re-pin deliberately when a server legitimately updates its tools.
+      A single page of a paginated list (carrying nextCursor) is refused:
+      merge every page's "tools" first, or the pin covers only a subset.
 
   mcp-gatepost audit-verify <audit.jsonl | ->
       Verify the audit log hash chain. Exit 0 intact, 1 broken (prints the
@@ -373,8 +375,27 @@ async function main(): Promise<void> {
     const tools = Array.isArray(parsed) ? parsed
       : (parsed as { tools?: unknown })?.tools ??
         (parsed as { result?: { tools?: unknown } })?.result?.tools;
-    if (!Array.isArray(tools) || tools.some((t) => !t || typeof (t as McpToolDef).name !== "string"))
+    if (!Array.isArray(tools) || tools.some((t) => !t || typeof (t as McpToolDef).name !== "string" || (t as McpToolDef).name === ""))
       fail('expected {"tools":[{"name":...}, ...]}, a bare tool array, or a JSON-RPC tools/list response');
+    // A page carrying nextCursor is a subset of the server's tools:
+    // pinning it would make every other page look like drift (and leave
+    // the unpinned tools unreviewed). Refuse rather than fingerprint a
+    // partial list silently.
+    const nextCursor = Array.isArray(parsed) ? undefined
+      : (parsed as { nextCursor?: unknown })?.nextCursor ??
+        (parsed as { result?: { nextCursor?: unknown } })?.result?.nextCursor;
+    if (nextCursor !== undefined && nextCursor !== null)
+      fail("this tools/list result is one page of a paginated list (it carries " +
+        "nextCursor); fingerprinting it would pin only a subset of the server's " +
+        "tools. Follow the cursor to collect every page, merge the \"tools\" " +
+        'arrays into one {"tools":[...]} file, and fingerprint that.');
+    const seenNames = new Set<string>();
+    for (const t of tools as McpToolDef[]) {
+      if (seenNames.has(t.name))
+        fail(`duplicate tool name "${t.name}" in the tools list; which definition ` +
+          "a client would adopt is undefined, so this list cannot be pinned as-is");
+      seenNames.add(t.name);
+    }
     console.log(JSON.stringify(fingerprintTools(tools as McpToolDef[]), null, 2));
     return;
   }
