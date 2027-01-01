@@ -69,6 +69,82 @@ export interface Policy {
    * individual call is allowed, the thousandth is not.
    */
   limits?: CallLimit[];
+  /**
+   * Response/output inspection for `tools/call` results (proxy only).
+   * The request policy cannot stop an allowed tool from *returning* a
+   * secret (read_file on a config the allowlist permitted, a search
+   * result quoting a leaked token, …), so the proxy can inspect result
+   * text before the client — and therefore the model — sees it.
+   * `true` enables the defaults (built-in high-confidence secret
+   * shapes, action `"redact"`); an object tunes it (see
+   * ResponseInspection). Unset/`false` (the default) leaves responses
+   * byte-for-byte untouched: inspection is opt-in so existing setups
+   * never change behaviour underfoot, and the starter policy from
+   * `mcp-gatepost init` turns it on explicitly. Shadow mode audits
+   * findings but forwards the original response unredacted, like
+   * every other shadow decision.
+   */
+  responseInspection?: boolean | ResponseInspection;
+}
+
+/** What to do when response inspection finds something. */
+export type ResponseAction =
+  /** Replace each match with `[REDACTED:<rule>]` and forward. */
+  | "redact"
+  /** Refuse the whole response with JSON-RPC `-32005`; the client
+   *  never sees any of the original text. */
+  | "block"
+  /** Forward unchanged; record findings in the audit log / stderr. */
+  | "audit"
+  /** Do not inspect (per-tool escape hatch for tools that legitimately
+   *  return credentials, e.g. a token-minting tool). */
+  | "off";
+
+/** A user-supplied response pattern. Matches are replaced whole (no
+ *  capture-group substitution, so a captured secret cannot leak back). */
+export interface ResponsePattern {
+  /** Rule name used in placeholders and audit findings: `[a-z0-9_-]+`. */
+  name: string;
+  /** Regex source. Case-sensitive unless `flags` includes `i` (secret
+   *  shapes are case-sensitive, unlike denyArgPatterns). */
+  pattern: string;
+  /** Subset of `imsu`; `g` is added internally. */
+  flags?: string;
+}
+
+export interface ResponseToolRule {
+  /** Tool glob (exact or trailing `*`); first matching rule wins. */
+  tool: string;
+  action?: ResponseAction;
+  /** Use the built-in secret shapes. Default true. */
+  builtin?: boolean;
+  /** Extra patterns, added to (not replacing) the global ones. */
+  patterns?: ResponsePattern[];
+  /** Per-text-field character cap; see `onOversize`. */
+  maxTextChars?: number;
+  onOversize?: "truncate" | "block" | "audit";
+}
+
+export interface ResponseInspection {
+  /** Default `"redact"`. */
+  action?: ResponseAction;
+  /** Use the built-in secret shapes. Default true. */
+  builtin?: boolean;
+  patterns?: ResponsePattern[];
+  /**
+   * Cap each inspected text field at this many characters (applied
+   * after redaction). Default: no cap — a legitimately large file
+   * read must not be silently cut unless the operator asked.
+   */
+  maxTextChars?: number;
+  /**
+   * Oversize handling. Default `"truncate"` (cut with a marker naming
+   * how many chars were omitted), or `"audit"` when `action` is
+   * `"audit"`. `"block"` refuses the whole response.
+   */
+  onOversize?: "truncate" | "block" | "audit";
+  /** Per-tool overrides; fields a rule sets win over the globals. */
+  tools?: ResponseToolRule[];
 }
 
 export interface CallLimit {
@@ -121,7 +197,7 @@ export class PolicyError extends Error {
   }
 }
 
-const POLICY_KEYS = ["allowTools", "denyTools", "confirmTools", "redactKeys", "denyArgPatterns", "argConstraints", "pinnedTools", "pinnedToolsListHash", "onToolDrift", "allowMethods", "limits"] as const;
+const POLICY_KEYS = ["allowTools", "denyTools", "confirmTools", "redactKeys", "denyArgPatterns", "argConstraints", "pinnedTools", "pinnedToolsListHash", "onToolDrift", "allowMethods", "limits", "responseInspection"] as const;
 const GLOB_KEYS = new Set(["allowTools", "denyTools", "confirmTools", "allowMethods"]);
 
 /**
@@ -141,7 +217,8 @@ export function validatePolicy(input: unknown): Policy {
   }
   for (const key of POLICY_KEYS) {
     if (key === "argConstraints" || key === "pinnedTools" ||
-        key === "pinnedToolsListHash" || key === "onToolDrift" || key === "limits") continue;
+        key === "pinnedToolsListHash" || key === "onToolDrift" || key === "limits" ||
+        key === "responseInspection") continue;
     const value = obj[key];
     if (value === undefined) continue;
     if (!Array.isArray(value)) {
@@ -288,6 +365,111 @@ export function validatePolicy(input: unknown): Policy {
       });
     }
   }
+  if (obj.responseInspection !== undefined &&
+      typeof obj.responseInspection !== "boolean") {
+    const ri = obj.responseInspection;
+    if (!ri || typeof ri !== "object" || Array.isArray(ri)) {
+      problems.push(`responseInspection must be true, false, or an object like { "action": "redact" }`);
+    } else {
+      const RKEYS = ["action", "builtin", "patterns", "maxTextChars", "onOversize", "tools"];
+      const ACTIONS = ["redact", "block", "audit", "off"];
+      const checkPatterns = (value: unknown, at: string): void => {
+        if (value === undefined) return;
+        if (!Array.isArray(value) || value.length === 0) {
+          problems.push(`${at} must be a non-empty array of { "name", "pattern" } objects`);
+          return;
+        }
+        const names = new Set<string>();
+        value.forEach((raw, i) => {
+          const pat = `${at}[${i}]`;
+          if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+            problems.push(`${pat} must be an object like { "name": "internal-id", "pattern": "INT-\\\\d+" }`);
+            return;
+          }
+          const p = raw as Record<string, unknown>;
+          for (const k of Object.keys(p))
+            if (!["name", "pattern", "flags"].includes(k))
+              problems.push(`${pat} has unknown key "${k}" (known: name, pattern, flags) — typo?`);
+          if (typeof p.name !== "string" || !/^[a-z0-9][a-z0-9_-]*$/.test(p.name)) {
+            problems.push(`${pat}.name must match [a-z0-9][a-z0-9_-]* (it appears in placeholders and audit findings)`);
+          } else if (names.has(p.name)) {
+            problems.push(`${pat}.name "${p.name}" is duplicated in ${at}`);
+          } else if (BUILTIN_RESPONSE_RULE_NAMES.has(p.name) || p.name === "oversize") {
+            problems.push(`${pat}.name "${p.name}" collides with a built-in rule name; pick another`);
+          } else names.add(p.name);
+          if (p.flags !== undefined &&
+              (typeof p.flags !== "string" || !/^[imsu]*$/.test(p.flags) ||
+               new Set(p.flags).size !== p.flags.length))
+            problems.push(`${pat}.flags must be a duplicate-free subset of "imsu" ("g" is added internally)`);
+          if (typeof p.pattern !== "string" || p.pattern === "") {
+            problems.push(`${pat}.pattern must be a non-empty regex source string`);
+          } else {
+            try { new RegExp(p.pattern, typeof p.flags === "string" ? p.flags : ""); }
+            catch (e) { problems.push(`${pat}.pattern is not a valid regex: ${(e as Error).message}`); }
+            if (hasCatastrophicShape(p.pattern))
+              problems.push(`${pat}.pattern has a nested-quantifier shape that can backtrack exponentially on server-controlled output; rewrite it`);
+          }
+        });
+      };
+      const checkRuleFields = (r: Record<string, unknown>, at: string): void => {
+        if (r.action !== undefined && !ACTIONS.includes(r.action as string))
+          problems.push(`${at}.action must be "redact", "block", "audit" or "off", got ${JSON.stringify(r.action)}`);
+        if (r.builtin !== undefined && typeof r.builtin !== "boolean")
+          problems.push(`${at}.builtin must be true or false`);
+        if (r.maxTextChars !== undefined &&
+            (typeof r.maxTextChars !== "number" || !Number.isInteger(r.maxTextChars) ||
+             r.maxTextChars < 1 || r.maxTextChars > 16_777_216))
+          problems.push(`${at}.maxTextChars must be an integer between 1 and 16777216, got ${JSON.stringify(r.maxTextChars)}`);
+        if (r.onOversize !== undefined &&
+            !["truncate", "block", "audit"].includes(r.onOversize as string))
+          problems.push(`${at}.onOversize must be "truncate", "block" or "audit", got ${JSON.stringify(r.onOversize)}`);
+        checkPatterns(r.patterns, `${at}.patterns`);
+      };
+      const g = ri as Record<string, unknown>;
+      for (const k of Object.keys(g))
+        if (!RKEYS.includes(k)) problems.push(`responseInspection has unknown key "${k}" (known: ${RKEYS.join(", ")}) — typo?`);
+      checkRuleFields(g, "responseInspection");
+      let toolRules: Array<Record<string, unknown>> = [];
+      if (g.tools !== undefined) {
+        if (!Array.isArray(g.tools) || g.tools.length === 0) {
+          problems.push("responseInspection.tools must be a non-empty array of per-tool rules");
+        } else {
+          const seenTools = new Set<string>();
+          g.tools.forEach((raw, i) => {
+            const at = `responseInspection.tools[${i}]`;
+            if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+              problems.push(`${at} must be an object like { "tool": "read_*", "action": "block" }`);
+              return;
+            }
+            const r = raw as Record<string, unknown>;
+            toolRules.push(r);
+            for (const k of Object.keys(r))
+              if (!["tool", ...RKEYS.filter((x) => x !== "tools")].includes(k))
+                problems.push(`${at} has unknown key "${k}" (known: tool, action, builtin, patterns, maxTextChars, onOversize) — typo?`);
+            if (typeof r.tool !== "string" || r.tool.trim() === "" || r.tool !== r.tool.trim()) {
+              problems.push(`${at}.tool must be a non-empty tool name/glob without surrounding whitespace`);
+            } else {
+              const star = r.tool.indexOf("*");
+              if (star !== -1 && star !== r.tool.length - 1)
+                problems.push(`${at}.tool "${r.tool}": only a single trailing "*" glob is supported`);
+              if (seenTools.has(r.tool))
+                problems.push(`${at}.tool "${r.tool}" duplicates an earlier rule (first match wins, so this one would never apply)`);
+              seenTools.add(r.tool);
+            }
+            checkRuleFields(r, at);
+          });
+        }
+      }
+      // A config that can never find or cut anything is a typo, not a
+      // policy: builtins off everywhere, no custom patterns, no cap.
+      const anyDetection =
+        g.builtin !== false || g.patterns !== undefined || g.maxTextChars !== undefined ||
+        toolRules.some((r) => r.builtin === true || r.patterns !== undefined ||
+                              r.maxTextChars !== undefined);
+      if (!anyDetection && g.action !== "off")
+        problems.push("responseInspection disables the built-in patterns and sets no custom patterns or maxTextChars, so it would inspect nothing");
+    }
+  }
   if (problems.length) throw new PolicyError(problems);
   return obj as Policy;
 }
@@ -382,34 +564,168 @@ function isSensitiveKeyUncached(key: string, extraKeys: string[]): boolean {
   return extraKeys.some((k) => lower.includes(k.toLowerCase()));
 }
 
-/** Well-known secret shapes redacted wherever they appear in a string value. */
-const SECRET_VALUE_PATTERNS: Array<[RegExp, string]> = [
-  [/-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z ]*PRIVATE KEY-----|$)/g, "[REDACTED:private-key]"],
-  [/\bBearer\s+[A-Za-z0-9._~+/=-]{8,}/gi, "Bearer [REDACTED]"],
-  [/\bsk-[A-Za-z0-9_-]{16,}/g, "[REDACTED:api-key]"],
-  [/\bgh[pousr]_[A-Za-z0-9]{20,}/g, "[REDACTED:github-token]"],
-  [/\bgithub_pat_[A-Za-z0-9_]{20,}/g, "[REDACTED:github-token]"],
-  [/\bAKIA[0-9A-Z]{16}\b/g, "[REDACTED:aws-key]"],
-  [/\bxox[baprs]-[A-Za-z0-9-]{10,}/g, "[REDACTED:slack-token]"],
-  [/\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{5,}/g, "[REDACTED:jwt]"],
-  [/([?&](?:access_token|api_key|apikey|token|secret|password)=)[^&\s"']+/gi, "$1[REDACTED]"],
-  // URL userinfo / connection strings: scheme://user:password@host
-  [/([a-z][a-z0-9+.-]*:\/\/[^/\s:@"']+:)[^@\s"']+@/gi, "$1[REDACTED]@"],
-  [/\b(authorization\s*[:=]\s*)(basic|bearer|token)\s+\S+/gi, "$1$2 [REDACTED]"],
-  [/\b(cookie|set-cookie)\s*:\s*[^\r\n]+/gi, "$1: [REDACTED]"],
-  [/\bAIza[0-9A-Za-z_-]{35}\b/g, "[REDACTED:google-api-key]"],
-  [/\bnpm_[A-Za-z0-9]{36,}\b/g, "[REDACTED:npm-token]"],
+/**
+ * Well-known secret shapes, shared by audit redaction (arguments) and
+ * response inspection (tool output) so the two never drift apart.
+ * `response: true` marks the subset trusted on tool *output*, where a
+ * false positive destroys data the agent legitimately asked for: only
+ * shapes with a distinctive prefix/length/structure qualify. Generic
+ * high-entropy strings, UUIDs and git SHAs deliberately match nothing
+ * (indistinguishable from ordinary ids), and neither do sensitive
+ * assignments (`password: …`), cookie headers or Basic credentials —
+ * those redact in the audit log, where a false positive costs nothing,
+ * but on output they would mangle source code and docs a read tool
+ * returned on purpose. Operators who want them on output can add a
+ * custom response pattern. Publishable keys (`pk_live_…`) are excluded
+ * for the same reason: they are public by design.
+ */
+interface SecretPatternDef {
+  name: string;
+  re: RegExp;
+  /** Replacement; `$1`/`$2` expand capture groups (context we keep). */
+  replacement: string;
+  response?: boolean;
+  /** Extra structural check a regex cannot express (JWT header, PEM body). */
+  accept?: (match: string) => boolean;
+}
+
+/** A JWT-shaped string is only a credential if its header segment really
+ *  decodes to a JOSE header (`{"alg":…}`); random `eyJ…` text is not. */
+function isJwtHeader(match: string): boolean {
+  try {
+    const header = JSON.parse(
+      Buffer.from(match.split(".")[0]!, "base64url").toString("utf8")) as unknown;
+    return !!header && typeof header === "object" &&
+      typeof (header as { alg?: unknown }).alg === "string";
+  } catch { return false; }
+}
+
+/** A PEM block is only a key if it carries a real base64 body; the
+ *  header/footer alone (docs, templates, `...` elisions) is not. An
+ *  unterminated block counts only if every line is base64/header-like,
+ *  so prose following a mentioned header is never swallowed. */
+function isPemKeyBlock(match: string): boolean {
+  const lines = match.split("\n").slice(1);
+  const body = lines.filter((l) => !l.startsWith("-----END"));
+  const b64Chars = body.join("").replace(/[^A-Za-z0-9+/=]/g, "").length;
+  if (b64Chars < 64) return false;
+  if (match.includes("-----END")) return true;
+  return body.every((l) => l.trim() === "" || /^[A-Za-z0-9+/=]+$/.test(l.trim()) ||
+    /^[A-Za-z-]+:\s/.test(l.trim()));
+}
+
+const SECRET_PATTERNS: SecretPatternDef[] = [
+  { name: "private-key", response: true, accept: isPemKeyBlock,
+    re: /-----BEGIN [A-Z ]*PRIVATE KEY(?: BLOCK)?-----[\s\S]*?(?:-----END [A-Z ]*PRIVATE KEY(?: BLOCK)?-----|$)/g,
+    replacement: "[REDACTED:private-key]" },
+  // 16+ token chars: "Bearer authentication"/"bearer certificates" are
+  // prose, and their following word is shorter than any real token.
+  { name: "bearer-token", response: true,
+    re: /(?<![A-Za-z0-9])[Bb]earer[ \t]+[A-Za-z0-9._~+/=-]{16,}/g,
+    replacement: "Bearer [REDACTED:bearer-token]" },
+  // Stripe secret/restricted keys (publishable pk_ deliberately absent).
+  { name: "stripe-secret-key", response: true,
+    re: /(?<![A-Za-z0-9_])(?:sk|rk)_(?:live|test)_[A-Za-z0-9]{16,}/g,
+    replacement: "[REDACTED:stripe-secret-key]" },
+  // OpenAI/Anthropic-style keys. 20+ chars after the prefix spares
+  // placeholders like sk-your-api-key-here (17) and short sk- ids.
+  { name: "api-key", response: true,
+    re: /(?<![A-Za-z0-9_-])sk-[A-Za-z0-9_-]{20,}/g,
+    replacement: "[REDACTED:api-key]" },
+  { name: "github-token", response: true,
+    re: /(?<![A-Za-z0-9_])gh[pousr]_[A-Za-z0-9]{20,}/g,
+    replacement: "[REDACTED:github-token]" },
+  { name: "github-token", response: true,
+    re: /(?<![A-Za-z0-9_])github_pat_[A-Za-z0-9_]{20,}/g,
+    replacement: "[REDACTED:github-token]" },
+  { name: "gitlab-token", response: true,
+    re: /(?<![A-Za-z0-9_-])glpat-[A-Za-z0-9_-]{20,}/g,
+    replacement: "[REDACTED:gitlab-token]" },
+  { name: "slack-token", response: true,
+    re: /(?<![A-Za-z0-9_-])xox[baprs]-[A-Za-z0-9-]{10,}/g,
+    replacement: "[REDACTED:slack-token]" },
+  // AWS access key ids are exactly 20 chars; a 21st alnum means it is
+  // some other identifier, not a key id.
+  { name: "aws-access-key", response: true,
+    re: /(?<![A-Za-z0-9])(?:AKIA|ASIA)[0-9A-Z]{16}(?![A-Za-z0-9])/g,
+    replacement: "[REDACTED:aws-access-key]" },
+  { name: "google-api-key", response: true,
+    re: /(?<![A-Za-z0-9_-])AIza[0-9A-Za-z_-]{35}(?![A-Za-z0-9_-])/g,
+    replacement: "[REDACTED:google-api-key]" },
+  { name: "npm-token", response: true,
+    re: /(?<![A-Za-z0-9_])npm_[A-Za-z0-9]{36,}/g,
+    replacement: "[REDACTED:npm-token]" },
+  { name: "huggingface-token", response: true,
+    re: /(?<![A-Za-z0-9_])hf_[A-Za-z0-9]{34}(?![A-Za-z0-9])/g,
+    replacement: "[REDACTED:huggingface-token]" },
+  { name: "jwt", response: true, accept: isJwtHeader,
+    re: /(?<![A-Za-z0-9_-])eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{5,}/g,
+    replacement: "[REDACTED:jwt]" },
+  // Explicit credential parameters in a URL a tool returned.
+  { name: "url-query-token", response: true,
+    re: /([?&](?:access_token|api_key|apikey|token|secret|password)=)[^&\s"']+/gi,
+    replacement: "$1[REDACTED:url-query-token]" },
+  // URL userinfo / connection strings: scheme://user:password@host.
+  // Only the password is replaced, so the shape stays debuggable.
+  { name: "url-credentials", response: true,
+    re: /([a-z][a-z0-9+.-]*:\/\/[^/\s:@"']+:)[^@\s"']+@/gi,
+    replacement: "$1[REDACTED:url-credentials]@" },
+  // --- audit-redaction only (too false-positive-prone for output) ---
+  { name: "authorization-header",
+    re: /\b(authorization\s*[:=]\s*)(basic|bearer|token)\s+\S+/gi,
+    replacement: "$1$2 [REDACTED]" },
+  { name: "cookie-header",
+    re: /\b(cookie|set-cookie)\s*:\s*[^\r\n]+/gi,
+    replacement: "$1: [REDACTED]" },
   // Sensitive assignments embedded in a string value (command lines, env
   // dumps, config snippets): API_KEY=..., "password: ...", --password ...
-  [/\b(api[_-]?key|access[_-]?token|auth[_-]?token|client[_-]?secret|secret|password|passwd|pwd)(\s*[:=]\s*)("[^"]*"|'[^']*'|[^\s"',;&]+)/gi,
-   "$1$2[REDACTED]"],
-  [/(--(?:api[_-]?key|access[_-]?token|auth[_-]?token|secret|password|passwd|pwd)(?:=|\s+))("[^"]*"|'[^']*'|[^\s"',;&]+)/gi,
-   "$1[REDACTED]"],
+  { name: "sensitive-assignment",
+    re: /\b(api[_-]?key|access[_-]?token|auth[_-]?token|client[_-]?secret|secret|password|passwd|pwd)(\s*[:=]\s*)("[^"]*"|'[^']*'|[^\s"',;&]+)/gi,
+    replacement: "$1$2[REDACTED]" },
+  { name: "sensitive-flag",
+    re: /(--(?:api[_-]?key|access[_-]?token|auth[_-]?token|secret|password|passwd|pwd)(?:=|\s+))("[^"]*"|'[^']*'|[^\s"',;&]+)/gi,
+    replacement: "$1[REDACTED]" },
 ];
-export function redactStringValue(s: string): string {
+
+/** Built-in response-inspection rule names, in application order. */
+export const BUILTIN_RESPONSE_RULES: string[] = [
+  ...new Set(SECRET_PATTERNS.filter((d) => d.response).map((d) => d.name)),
+];
+const BUILTIN_RESPONSE_RULE_NAMES = new Set(BUILTIN_RESPONSE_RULES);
+
+/**
+ * Documented example credentials and obvious fillers are not findings:
+ * the AWS docs example key id, and any match containing a run of 12+
+ * identical characters (`sk-xxxx…`, `ghp_0000…`, a placeholder password
+ * in a URL). A real random credential containing such a run is
+ * vanishingly unlikely; a docs page full of placeholders is not.
+ */
+const KNOWN_EXAMPLE_SECRETS = new Set(["AKIAIOSFODNN7EXAMPLE"]);
+function isPlaceholderMatch(match: string): boolean {
+  return KNOWN_EXAMPLE_SECRETS.has(match) || /(.)\1{11,}/.test(match);
+}
+
+function applySecretPatterns(
+  s: string,
+  defs: SecretPatternDef[],
+  opts: { placeholderGuard?: boolean; onMatch?: (rule: string) => void } = {},
+): string {
   let out = s;
-  for (const [re, replacement] of SECRET_VALUE_PATTERNS) out = out.replace(re, replacement);
+  for (const def of defs) {
+    out = out.replace(def.re, (...args: unknown[]) => {
+      const match = args[0] as string;
+      if (opts.placeholderGuard && isPlaceholderMatch(match)) return match;
+      if (def.accept && !def.accept(match)) return match;
+      opts.onMatch?.(def.name);
+      return def.replacement.replace(/\$(\d)/g,
+        (_, n: string) => (args[Number(n)] as string | undefined) ?? "");
+    });
+  }
   return out;
+}
+
+export function redactStringValue(s: string): string {
+  return applySecretPatterns(s, SECRET_PATTERNS);
 }
 
 const MAX_REDACT_DEPTH = 32;
@@ -680,8 +996,13 @@ export interface AuditEntry {
   entryHash?: string;
   /** How a confirm verdict was resolved: "confirm-allowed" (flag),
    *  "confirm-approved" / "confirm-rejected" / "confirm-timeout" /
-   *  "confirm-unavailable" (interactive prompt). */
+   *  "confirm-unavailable" (interactive prompt). Response-inspection
+   *  entries use "response-redacted" / "response-blocked" /
+   *  "response-audit" / "response-truncated". */
   override?: string;
+  /** Response-inspection findings: rule names and match counts only.
+   *  The matched secret text is never written to the audit log. */
+  findings?: ResponseFinding[];
 }
 
 /**
@@ -754,7 +1075,7 @@ export function verifyAuditChain(entries: AuditEntry[]): number {
 
 export function auditLog(
   path: string, call: ToolCall, verdict: Verdict,
-  extra: Pick<AuditEntry, "dryRun" | "shadow" | "override"> = {},
+  extra: Pick<AuditEntry, "dryRun" | "shadow" | "override" | "findings"> = {},
 ): AuditEntry {
   const base: Omit<AuditEntry, "entryHash"> = {
     v: 1, ts: new Date().toISOString(), tool: call.tool,
@@ -790,6 +1111,10 @@ export const EXAMPLE_POLICY: Policy = {
     "\\.ssh[/\\\\]",
     "(^|[/\\\\._-])credentials($|[./\\\\])",
   ],
+  // Starter policies inspect tool output too: an allowed read must not
+  // hand the model a credential it happened to find. Existing policy
+  // files without this field keep the old pass-through behaviour.
+  responseInspection: { action: "redact" },
 };
 
 
@@ -941,6 +1266,12 @@ export function parseAuditLog(text: string): AuditEntry[] {
       ...(typeof e.prevHash === "string" ? { prevHash: e.prevHash } : {}),
       ...(typeof e.entryHash === "string" ? { entryHash: e.entryHash } : {}),
       ...(typeof e.override === "string" ? { override: e.override } : {}),
+      ...(Array.isArray(e.findings)
+        ? { findings: e.findings.filter(
+            (f): f is ResponseFinding => !!f && typeof f === "object" &&
+              typeof (f as ResponseFinding).rule === "string" &&
+              typeof (f as ResponseFinding).count === "number") }
+        : {}),
     });
   });
   return entries;
@@ -1090,4 +1421,238 @@ export class CallLimiter {
     }
     return [];
   }
+}
+
+// -------------------------------------------------- response inspection
+
+export interface ResponseFinding {
+  /** Rule name (built-in, custom pattern name, or "oversize"). */
+  rule: string;
+  count: number;
+}
+
+export interface InspectedResult {
+  /** Effective action for this tool after per-tool overrides. */
+  action: ResponseAction;
+  /** True when the response must not reach the client as-is: a
+   *  `block` finding, an oversize block, an unscannable result under
+   *  redact/block, or an unusable custom pattern (fail closed). */
+  blocked: boolean;
+  /** True when `result` differs from the input (redaction/truncation). */
+  changed: boolean;
+  findings: ResponseFinding[];
+  /** Characters omitted by truncation across all text fields. */
+  truncatedChars: number;
+  /** Approximate bytes of binary payload (image/audio/resource blob)
+   *  that were skipped, never regex-scanned: base64 is not text, and
+   *  scanning it would only produce false positives inside legitimate
+   *  media. Size is reported so audit entries can note it passed. */
+  binaryBytes: number;
+  /** True when a bound (depth/nodes/string size) stopped the scan
+   *  early; under redact/block this blocks rather than forwarding a
+   *  partially-inspected result. */
+  scanTruncated: boolean;
+  /** Unusable custom patterns (library callers bypassing
+   *  validatePolicy). Non-empty implies blocked unless action=audit. */
+  errors: string[];
+  /** The result to forward. Same reference as the input when nothing
+   *  changed or the action is audit/off/block. */
+  result: unknown;
+}
+
+interface EffectiveResponseRule {
+  action: ResponseAction;
+  builtin: boolean;
+  patterns: ResponsePattern[];
+  maxTextChars?: number;
+  onOversize: "truncate" | "block" | "audit";
+}
+
+/**
+ * Resolve the effective inspection rule for a tool, or null when
+ * inspection is absent/disabled for it. Per-tool rules override the
+ * fields they set; custom patterns accumulate (global + tool).
+ */
+function effectiveResponseRule(
+  policy: Policy, tool: string,
+): EffectiveResponseRule | null {
+  const cfg = policy.responseInspection;
+  if (cfg === undefined || cfg === false) return null;
+  const global: ResponseInspection = cfg === true ? {} : cfg;
+  const rule = (global.tools ?? []).find((r) => matches(r.tool, tool));
+  const action = rule?.action ?? global.action ?? "redact";
+  if (action === "off") return null;
+  return {
+    action,
+    builtin: rule?.builtin ?? global.builtin ?? true,
+    patterns: [...(global.patterns ?? []), ...(rule?.patterns ?? [])],
+    maxTextChars: rule?.maxTextChars ?? global.maxTextChars,
+    onOversize: rule?.onOversize ?? global.onOversize ??
+      (action === "audit" ? "audit" : "truncate"),
+  };
+}
+
+/** Is response inspection enabled for at least some tool? (Proxy uses
+ *  this to decide how much server output it may buffer for scanning.) */
+export function responseInspectionEnabled(policy: Policy): boolean {
+  const cfg = policy.responseInspection;
+  if (cfg === undefined || cfg === false) return false;
+  if (cfg === true) return true;
+  return (cfg.action ?? "redact") !== "off" ||
+    (cfg.tools ?? []).some((r) => (r.action ?? cfg.action ?? "redact") !== "off");
+}
+
+const MAX_INSPECT_DEPTH = 32;
+const MAX_INSPECT_NODES = 10_000;
+/** Per-string scan bound: past this, regex time on server-controlled
+ *  text stops being predictable, so the scan reports truncation and
+ *  redact/block fail closed instead of scanning a prefix. */
+const MAX_INSPECT_STRING = 8 * 1024 * 1024;
+
+/**
+ * Inspect one `tools/call` result object (the JSON-RPC `result`, not
+ * the envelope; JSON-RPC `error` responses are never rewritten — the
+ * proxy forwards them untouched). Inspected text: `content[].text`,
+ * `content[].resource.text`, `resource_link` uri/name/description, and
+ * every string (keys included) inside `structuredContent`. Binary
+ * payloads (`image`/`audio` data, `resource.blob`) are skipped and
+ * only sized. Other result fields (`_meta`, …) pass through.
+ *
+ * Findings are counted identically for every action (audit/block run
+ * the same replacements on a scratch copy), so tuning in audit mode
+ * predicts redact mode. The input is never mutated.
+ */
+export function inspectToolResult(
+  policy: Policy, tool: string, result: unknown,
+): InspectedResult {
+  const eff = effectiveResponseRule(policy, tool);
+  const base: InspectedResult = {
+    action: eff?.action ?? "off", blocked: false, changed: false,
+    findings: [], truncatedChars: 0, binaryBytes: 0,
+    scanTruncated: false, errors: [], result,
+  };
+  if (!eff) return base;
+
+  // Compile custom patterns; an unusable one must fail closed, never
+  // throw into the proxy or silently skip a rule the operator wrote.
+  const custom: Array<{ name: string; re: RegExp }> = [];
+  for (const p of eff.patterns) {
+    try {
+      if (hasCatastrophicShape(p.pattern)) throw new Error("nested-quantifier shape");
+      custom.push({ name: p.name, re: new RegExp(p.pattern, `g${p.flags ?? ""}`) });
+    } catch (e) {
+      base.errors.push(`response pattern "${p.name}" is unusable (${(e as Error).message})`);
+    }
+  }
+  if (base.errors.length && eff.action !== "audit") base.blocked = true;
+
+  const counts = new Map<string, number>();
+  const count = (rule: string) => counts.set(rule, (counts.get(rule) ?? 0) + 1);
+  let oversizeBlock = false;
+
+  const processText = (s: string): string => {
+    if (s.length > MAX_INSPECT_STRING) { base.scanTruncated = true; return s; }
+    let out = s;
+    if (eff.builtin)
+      out = applySecretPatterns(out, SECRET_PATTERNS.filter((d) => d.response),
+        { placeholderGuard: true, onMatch: count });
+    for (const { name, re } of custom)
+      out = out.replace(re, (match: string) => {
+        if (isPlaceholderMatch(match)) return match;
+        count(name);
+        return `[REDACTED:${name}]`;
+      });
+    // `out` is the redacted scratch copy used for counting. Only the
+    // redact action forwards it; audit/block forward the original,
+    // except that an explicit onOversize:"truncate" cuts the original
+    // (never the scratch copy — audit must not silently redact).
+    let forwarded = eff.action === "redact" ? out : s;
+    if (eff.maxTextChars !== undefined && forwarded.length > eff.maxTextChars) {
+      count("oversize");
+      if (eff.onOversize === "truncate") {
+        const omitted = forwarded.length - eff.maxTextChars;
+        base.truncatedChars += omitted;
+        forwarded = `${forwarded.slice(0, eff.maxTextChars)}\n` +
+          `[truncated by mcp-gatepost: ${omitted} chars omitted]`;
+      } else if (eff.onOversize === "block") {
+        oversizeBlock = true;
+      }
+    }
+    return forwarded;
+  };
+
+  let nodes = 0;
+  const walkStructured = (v: unknown, depth: number): unknown => {
+    if (++nodes > MAX_INSPECT_NODES) { base.scanTruncated = true; return v; }
+    if (typeof v === "string") return processText(v);
+    if (depth > MAX_INSPECT_DEPTH) { base.scanTruncated = true; return v; }
+    if (Array.isArray(v)) return v.map((x) => walkStructured(x, depth + 1));
+    if (v && typeof v === "object") {
+      const out: Record<string, unknown> = {};
+      for (const [k, val] of Object.entries(v as Record<string, unknown>))
+        out[processText(k)] = walkStructured(val, depth + 1);
+      return out;
+    }
+    return v;
+  };
+
+  const binarySize = (data: unknown): void => {
+    if (typeof data === "string")
+      base.binaryBytes += Math.floor((data.length * 3) / 4);
+  };
+
+  let newResult = result;
+  if (result && typeof result === "object" && !Array.isArray(result)) {
+    const r = result as Record<string, unknown>;
+    const copy: Record<string, unknown> = { ...r };
+    if (Array.isArray(r.content)) {
+      copy.content = r.content.map((item) => {
+        if (!item || typeof item !== "object" || Array.isArray(item)) return item;
+        const it = { ...(item as Record<string, unknown>) };
+        if (typeof it.text === "string") it.text = processText(it.text);
+        if (it.type === "image" || it.type === "audio") binarySize(it.data);
+        if (it.type === "resource_link") {
+          for (const k of ["uri", "name", "description"])
+            if (typeof it[k] === "string") it[k] = processText(it[k] as string);
+        }
+        if (it.resource && typeof it.resource === "object" && !Array.isArray(it.resource)) {
+          const res = { ...(it.resource as Record<string, unknown>) };
+          if (typeof res.text === "string") res.text = processText(res.text);
+          binarySize(res.blob);
+          it.resource = res;
+        }
+        return it;
+      });
+    }
+    if (r.structuredContent !== undefined)
+      copy.structuredContent = walkStructured(r.structuredContent, 0);
+    newResult = copy;
+  } else if (result !== undefined && result !== null) {
+    // A non-object result is malformed MCP, but a bare string result
+    // could still carry a secret; inspect it rather than waving it by.
+    if (typeof result === "string") newResult = processText(result);
+  }
+
+  base.findings = [...counts.entries()]
+    .map(([rule, n]) => ({ rule, count: n }))
+    .sort((a, b) => (a.rule < b.rule ? -1 : 1));
+  const secretFindings = base.findings.some((f) => f.rule !== "oversize");
+  if (eff.action === "block" && secretFindings) base.blocked = true;
+  if (oversizeBlock) base.blocked = true;
+  if (base.scanTruncated && eff.action !== "audit") base.blocked = true;
+
+  // Only redact (and an explicit truncate under audit/block) may alter
+  // what the client receives; audit and block forward/refuse the
+  // original, so their scratch replacements are discarded here.
+  if (!base.blocked &&
+      ((eff.action === "redact" && secretFindings) || base.truncatedChars > 0)) {
+    base.changed = true;
+    base.result = newResult;
+  }
+  return base;
+}
+
+/** Effective response-inspection action for a tool ("off" when absent). */
+export function responseActionFor(policy: Policy, tool: string): ResponseAction {
+  return effectiveResponseRule(policy, tool)?.action ?? "off";
 }

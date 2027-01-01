@@ -12,8 +12,9 @@ asked. A malicious server or a prompt injection can then read secret files,
 exfiltrate data, or run destructive commands. mcp-gatepost sits on stdio
 between your MCP client and one local server: it allowlists tools, pins
 their fingerprints against rug pulls, constrains arguments (paths,
-domains, patterns), asks a human on the terminal before writes, and keeps
-a redacted, hash-chained audit log. Roll it out in **shadow mode**
+domains, patterns), asks a human on the terminal before writes, inspects
+tool *output* for leaked credentials, and keeps a redacted, hash-chained
+audit log. Roll it out in **shadow mode**
 (audit-only) first, then enforce.
 
 **Deliberately narrow scope.** This is a lightweight local seatbelt for a
@@ -107,6 +108,7 @@ $ echo $?
 | `onToolDrift` | `"deny"` (default when pins are set) or `"warn"` for tools/list drift. |
 | `allowMethods` | Client->server method allowlist (exact / trailing `*` glob). When set, unlisted methods (`resources/read`, …) are refused and audited instead of forwarded ungated. No implicit baseline. |
 | `limits` | Call budgets / circuit breakers (below): per-tool-glob rate, session total, and identical-repeat caps. |
+| `responseInspection` | Inspect `tools/call` output for leaked secrets (below): `true` for defaults, or an object with action/patterns/per-tool rules. Unset = responses pass through untouched. |
 
 Tool patterns are exact names or a single trailing `*` glob (`search_*`),
 matched case-sensitively. Invalid policies (typos, wrong types, bad globs,
@@ -202,6 +204,92 @@ must satisfy every allowlist present (see
 - `required: true` denies a matching call that omits the argument;
   non-string values fail closed. Deny reasons name the constraint, never
   the offending value.
+
+### Response inspection (`responseInspection`)
+
+The request policy cannot stop an *allowed* tool from returning a
+secret — `read_file` on a config the allowlist permitted, a search
+result quoting a leaked token. Response inspection checks `tools/call`
+output before the client (and therefore the model) sees it. It is
+**opt-in**: with no `responseInspection` field, responses pass through
+byte-for-byte as before, so existing setups never change behaviour
+underfoot. The starter policy written by `mcp-gatepost init` enables
+it (`"action": "redact"`); see
+[`examples/policy.response.json`](examples/policy.response.json).
+
+```json
+"responseInspection": {
+  "action": "redact",
+  "maxTextChars": 200000,
+  "patterns": [{ "name": "internal-id", "pattern": "INT-\\d+" }],
+  "tools": [
+    { "tool": "read_*", "action": "block" },
+    { "tool": "mint_token", "action": "off" }
+  ]
+}
+```
+
+`"responseInspection": true` is shorthand for the defaults. Actions:
+
+- **`redact`** (default): replace each match with `[REDACTED:<rule>]`
+  and forward the rest of the response.
+- **`block`**: refuse the whole response with JSON-RPC `-32005`; the
+  client never sees any of the original text.
+- **`audit`**: forward unchanged, record findings — the tuning mode.
+  Findings are counted identically for every action, so audit mode
+  predicts redact/block.
+- **`off`**: do not inspect (per-tool escape hatch for tools that
+  legitimately return credentials).
+
+Per-tool rules (`tools`, first glob match wins) override the fields
+they set; custom `patterns` accumulate (global + tool). Custom patterns
+are `{name, pattern, flags?}` — case-sensitive unless `flags` includes
+`i` (secret shapes are case-sensitive, unlike `denyArgPatterns`),
+replaced whole with no capture-group substitution, and rejected at
+load if uncompilable or catastrophic-backtracking-shaped. A pattern
+that is unusable at runtime fails closed (block under redact/block).
+
+What is inspected: `content[].text`, `content[].resource.text`,
+`resource_link` uri/name/description, and every string (keys included)
+inside `structuredContent`. Binary payloads (`image`/`audio` data,
+`resource.blob`) are **never regex-scanned** — base64 is not text and
+scanning it only false-positives inside legitimate media; their size
+is noted in the audit entry instead. JSON-RPC `error` responses are
+never rewritten, and other result fields (`_meta`, …) pass through.
+
+Built-in rules are deliberately only high-confidence shapes, because a
+false positive on output destroys data the agent asked for:
+`private-key` (PEM block with a real base64 body), `bearer-token`
+(16+ token chars, so "Bearer authentication" prose survives),
+`stripe-secret-key`, `api-key` (`sk-…`, 20+ chars, so
+`sk-your-api-key-here` survives), `github-token`, `gitlab-token`,
+`slack-token`, `aws-access-key` (exactly 20 chars), `google-api-key`,
+`npm-token`, `huggingface-token`, `jwt` (header must really decode to
+a JOSE header with `alg`), `url-query-token`, and `url-credentials`
+(only the password is replaced). Documented example credentials
+(`AKIAIOSFODNN7EXAMPLE`) and filler runs (`sk-xxxx…`, `ghp_0000…`) are
+not findings. Deliberately **not** built in: generic high-entropy
+strings, UUIDs and git SHAs (indistinguishable from ordinary ids),
+publishable keys (`pk_live_…`, public by design), and
+sensitive assignments / cookie headers / Basic credentials — those
+redact in the audit log, where a false positive costs nothing, but on
+output they would mangle source code a read tool returned on purpose.
+Add a custom pattern if you want them.
+
+`maxTextChars` caps each inspected text field (no cap by default — a
+legitimately large file read is not silently cut). `onOversize` is
+`"truncate"` (default; cut with a marker naming omitted chars),
+`"block"`, or `"audit"` (default when `action` is `"audit"`). A
+response too large to buffer for scanning (>16 MiB) is refused under
+redact/block rather than streamed unverified — padding must not
+bypass inspection — and forwarded with a log warning under
+audit/shadow. Shadow mode audits findings (including would-blocks)
+but forwards the original response unredacted, like every shadow
+decision. Findings are audited as `override: "response-redacted"` /
+`"response-blocked"` / `"response-audit"` / `"response-truncated"`
+with a `findings: [{rule, count}]` field — rule names and counts only,
+never the matched secret. Library: `inspectToolResult(policy, tool,
+result)`, `BUILTIN_RESPONSE_RULES`.
 
 ### Rug-pull detection (tool fingerprint pins)
 
@@ -361,7 +449,9 @@ const verdict = evaluateCall(policy, { tool: "read_file", args: { path: "a.ts" }
 
 `runProxy` is exported from `mcp-gatepost/proxy` (accepts an injectable
 `confirmer` for custom UIs), and the terminal confirmer from
-`mcp-gatepost/confirm`.
+`mcp-gatepost/confirm`. Response inspection is available standalone as
+`inspectToolResult(policy, tool, result)` (findings, redacted result,
+block decision; input never mutated).
 
 ## Demo (reproducible)
 
@@ -417,9 +507,11 @@ laptop).
   encoding (`%2eenv`), unicode tricks, symlinks, `../` traversal to a
   differently-named secret, or indirect references can evade regexes.
   The allowlist is the strong control; patterns are a backstop.
-- Allowed tools can still return harmful output (secret exfiltration via
-  results, prompt injection in tool output). Response inspection is not
-  implemented.
+- Allowed tools can still return harmful output. Opt-in
+  `responseInspection` catches known credential shapes in result text,
+  but it is shape-based defense-in-depth: encoded/obfuscated secrets,
+  secrets in binary payloads or `_meta`, and prompt injection in tool
+  output are not solved by it. Keep the allowlist tight.
 - Individually-allowed tools can chain into unsafe actions; gatepost
   judges each call on its own. Confirmation prompts can also be
   rubber-stamped under prompt fatigue — keep the confirm list short and
@@ -453,7 +545,7 @@ signal/EOF forwarding so servers don't orphan.
 
 - [x] Method allowlist beyond `tools/call` (`allowMethods` in the policy)
 - [ ] Per-server policies when proxying several servers
-- [ ] Response/output inspection and redaction
+- [x] Response/output inspection and redaction (`responseInspection` in the policy)
 - [x] Environment allowlist for the server child (`--env-allow`/`--env-minimal`)
 - [ ] Out-of-band confirmation (webhook / OS dialog) for GUI clients
 - [ ] Audit replay / report viewer

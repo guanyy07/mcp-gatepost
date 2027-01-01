@@ -39,6 +39,11 @@ Usage:
                                 secrets are NOT inherited. Without it the
                                 child inherits the full environment.
         --env-minimal           baseline-only child environment
+      Policy fields beyond the tool allowlist (see README): limits
+      (call budgets), allowMethods, argConstraints, pinnedTools
+      (rug-pull fingerprints), and responseInspection — inspect
+      tools/call output for leaked credentials (redact/block/audit,
+      per-tool rules; unset = pass-through).
 
   mcp-gatepost fingerprint <tools.json | ->
       Fingerprint a tools/list result ({"tools":[...]}, a bare array, or a

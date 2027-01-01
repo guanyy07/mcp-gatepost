@@ -1,7 +1,7 @@
 {
   "name": "mcp-gatepost",
   "version": "1.1.0",
-  "description": "Local least-privilege policy and audit proxy for MCP tool calls: allowlist, deny, interactive terminal confirmation, redacted audit log.",
+  "description": "Local least-privilege policy and audit proxy for MCP tool calls: allowlist, deny, interactive terminal confirmation, response inspection/redaction, redacted audit log.",
   "type": "module",
   "bin": {
     "mcp-gatepost": "dist/src/cli.js"
@@ -34,7 +34,8 @@
     "least-privilege",
     "audit",
     "tool-calls",
-    "ai-agents"
+    "ai-agents",
+    "redaction"
   ],
   "license": "MIT",
   "devDependencies": {

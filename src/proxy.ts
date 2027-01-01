@@ -2,8 +2,10 @@ import { spawn, type ChildProcess } from "node:child_process";
 import type { Readable, Writable } from "node:stream";
 import {
   auditLog, CallLimiter, describeDrift, diffToolFingerprints, ensureAuditFile, evaluateCall,
-  fingerprintTools, hasDrift, isMethodAllowed,
-  type McpToolDef, type Policy, type ToolCall, type ToolsFingerprint, type Verdict,
+  fingerprintTools, hasDrift, inspectToolResult, isMethodAllowed,
+  responseActionFor, responseInspectionEnabled,
+  type McpToolDef, type Policy, type ResponseFinding, type ToolCall,
+  type ToolsFingerprint, type Verdict,
 } from "./index.js";
 import { createTtyConfirmer, type Confirmer } from "./confirm.js";
 
@@ -78,6 +80,7 @@ export const ERR_POLICY_DENIED = -32001;
 export const ERR_CONFIRM_REQUIRED = -32002;
 export const ERR_TOOL_DRIFT = -32003;
 export const ERR_LIMIT_EXCEEDED = -32004;
+export const ERR_RESPONSE_BLOCKED = -32005;
 
 interface JsonRpcMessage {
   jsonrpc?: unknown; id?: unknown; method?: unknown;
@@ -218,7 +221,7 @@ export function runProxy(opts: ProxyOptions): Promise<number> {
         data: { decision: "deny", reasons: [`tools/list drift: ${detail}`] },
       } }) + "\n", "utf8");
     };
-    const mustRefuseOversized = (): boolean =>
+    const mustRefuseOversizedList = (): boolean =>
       pendingToolsList.size > 0 && driftMode === "deny" && !shadow;
     /** Returns a replacement line when the response must be refused, else null. */
     const checkToolsList = (msg: JsonRpcMessage): string | null => {
@@ -244,11 +247,143 @@ export function runProxy(opts: ProxyOptions): Promise<number> {
         data: { decision: "deny", reasons: [`tools/list drift: ${detail}`], drift },
       } }) + "\n";
     };
+    // --- response inspection: gate what an allowed tool returns ---
+    // Forwarded tools/call ids are remembered (id -> tool queue) so the
+    // matching result can be inspected under that tool's rule. JSON-RPC
+    // error responses are never rewritten. Findings audit rule names
+    // and counts only — never the matched text.
+    const inspectionOn = responseInspectionEnabled(opts.policy);
+    const pendingToolCalls = new Map<string, string[]>();
+    const registerToolCall = (msg: JsonRpcMessage, tool: string): void => {
+      if (!inspectionOn || !hasId(msg)) return;
+      const key = JSON.stringify(msg.id);
+      const queue = pendingToolCalls.get(key) ?? [];
+      queue.push(tool);
+      pendingToolCalls.set(key, queue);
+      // A server that never answers must not grow this without bound.
+      if (pendingToolCalls.size > 10_000)
+        pendingToolCalls.delete(pendingToolCalls.keys().next().value as string);
+    };
+    /** Buffer more server output when a call result may need scanning:
+     *  legitimate text results exceed the 1 MiB fingerprint cap, but
+     *  buffering is still bounded — past this, redact/block refuse the
+     *  unverifiable response instead of streaming it to the model. */
+    const MAX_INSPECT_SCAN = 16 * 1024 * 1024;
+    const serverScanCap = (): number =>
+      inspectionOn && pendingToolCalls.size > 0 ? MAX_INSPECT_SCAN : MAX_SERVER_SCAN;
+    const pendingCallEnforced = (): boolean => {
+      if (!inspectionOn || shadow) return false;
+      for (const queue of pendingToolCalls.values())
+        for (const tool of queue) {
+          const action = responseActionFor(opts.policy, tool);
+          if (action === "redact" || action === "block") return true;
+        }
+      return false;
+    };
+    const auditResponse = (
+      tool: string, decision: "allow" | "deny", reasons: string[],
+      override: string, findings: ResponseFinding[], binaryBytes: number,
+    ): boolean => {
+      if (!opts.auditPath) return true;
+      const args = binaryBytes > 0 ? { binaryBytesSkipped: binaryBytes } : {};
+      try {
+        auditLog(opts.auditPath, { tool, args },
+          { decision, reasons, redactedArgs: args },
+          { ...(shadow ? { dryRun: true, shadow: true } : {}), override,
+            ...(findings.length ? { findings } : {}) });
+        return true;
+      } catch (e) {
+        log(`cannot write audit log "${opts.auditPath}": ${(e as Error).message}`);
+        return false;
+      }
+    };
+    /** Replacement line for an inspected tools/call result, or null. */
+    const inspectToolResponse = (msg: JsonRpcMessage, tool: string): Buffer | null => {
+      if (!inspectionOn || msg.error !== undefined || !("result" in msg)) return null;
+      const inspected = inspectToolResult(opts.policy, tool, msg.result);
+      if (!inspected.findings.length && !inspected.errors.length &&
+          !inspected.scanTruncated) return null;
+      const reasons = [
+        ...inspected.findings.map((f) =>
+          `response inspection: rule "${f.rule}" matched ${f.count} time(s) ` +
+          `in output of tool "${tool}" (action ${inspected.action})`),
+        ...inspected.errors.map((e) => `response inspection: ${e}; failing closed`),
+        ...(inspected.scanTruncated
+          ? [`response inspection: output of tool "${tool}" too large/deep to scan completely`]
+          : []),
+        ...(inspected.truncatedChars > 0
+          ? [`response inspection: truncated ${inspected.truncatedChars} char(s) of oversize output from tool "${tool}"`]
+          : []),
+      ];
+      const secretFindings = inspected.findings.some((f) => f.rule !== "oversize");
+      const override = inspected.blocked ? "response-blocked"
+        : secretFindings
+          ? (inspected.action === "audit" ? "response-audit" : "response-redacted")
+          : inspected.action === "audit" ? "response-audit" : "response-truncated";
+      log(`${shadow ? "shadow: would apply" : "applied"} response inspection to ` +
+        `"${tool}" (${override}: ${inspected.findings.map((f) => `${f.rule}x${f.count}`).join(", ") || "unscannable"})`);
+      const audited = auditResponse(tool, inspected.blocked ? "deny" : "allow",
+        reasons, override, inspected.findings, inspected.binaryBytes);
+      if (shadow) return null; // forward original, like every shadow decision
+      // An enforced redaction/block that could not be audited must not
+      // pass unrecorded: refuse the response instead (fail closed).
+      if (inspected.blocked || (!audited && inspected.action !== "audit")) {
+        return Buffer.from(JSON.stringify({ jsonrpc: "2.0", id: msg.id, error: {
+          code: ERR_RESPONSE_BLOCKED,
+          message: `mcp-gatepost: tool response blocked by response inspection ` +
+            `(${reasons.join("; ")}). The original output was not forwarded.`,
+          data: { decision: "deny", reasons, findings: inspected.findings,
+            ...(audited ? {} : { auditFailed: true }) },
+        } }) + "\n", "utf8");
+      }
+      if (inspected.changed)
+        return Buffer.from(
+          JSON.stringify({ ...msg, result: inspected.result }) + "\n", "utf8");
+      return null;
+    };
+    /**
+     * A tools/call response past the inspection scan cap cannot be
+     * verified; under redact/block it is refused rather than streamed
+     * (padding a secret past the cap must not bypass inspection, the
+     * same argument as the tools/list refusal). The id/tool are only
+     * recoverable when exactly one call is outstanding.
+     */
+    const refuseOversizedResponse = (): Buffer => {
+      const only = pendingToolCalls.size === 1
+        ? [...pendingToolCalls.entries()][0] : undefined;
+      const tool = only && only[1].length === 1 ? only[1][0]! : "(tools/call)";
+      let id: unknown = null;
+      if (only) {
+        try { id = JSON.parse(only[0]); } catch { /* keep null */ }
+        pendingToolCalls.delete(only[0]);
+      }
+      const detail =
+        `tools/call response too large to inspect (>${MAX_INSPECT_SCAN} bytes); ` +
+        `refusing unverified output`;
+      const reasons = [`response inspection: ${detail}`];
+      log(`blocked oversize response for "${tool}" (${detail})`);
+      const audited = auditResponse(tool, "deny", reasons, "response-blocked",
+        [{ rule: "oversize", count: 1 }], 0);
+      return Buffer.from(JSON.stringify({ jsonrpc: "2.0", id, error: {
+        code: ERR_RESPONSE_BLOCKED,
+        message: `mcp-gatepost: ${detail}. Narrow the tool call, or set that ` +
+          `tool's responseInspection action to "audit"/"off" if output this ` +
+          `large is expected.`,
+        data: { decision: "deny", reasons, findings: [{ rule: "oversize", count: 1 }],
+          ...(audited ? {} : { auditFailed: true }) },
+      } }) + "\n", "utf8");
+    };
+    const refuseOversized = (): Buffer =>
+      mustRefuseOversizedList() ? refuseOversizedList() : refuseOversizedResponse();
+    const mustRefuseOversized = (): boolean =>
+      mustRefuseOversizedList() || pendingCallEnforced();
     const inspectServerLine = (line: Buffer): Buffer | null => {
-      if (line.length > MAX_SERVER_SCAN) {
-        if (mustRefuseOversized()) return refuseOversizedList();
+      if (line.length > serverScanCap()) {
+        if (mustRefuseOversized()) return refuseOversized();
         if (pendingToolsList.size > 0)
           log("server message too large to fingerprint; if it was a tools/list response, drift detection was skipped for it (warn/shadow mode)");
+        if (inspectionOn && pendingToolCalls.size > 0)
+          log("server message too large to inspect; if it was a tools/call response, response inspection was skipped for it (audit/shadow/off mode)");
         return null;
       }
       try {
@@ -257,9 +392,20 @@ export function runProxy(opts: ProxyOptions): Promise<number> {
           log(`server-initiated request "${msg.method}" forwarded (not policy-gated; ` +
             `governed by the capabilities the client declared)`);
         // Response to a client tools/list we forwarded: fingerprint it.
-        if (hasId(msg) && pendingToolsList.delete(JSON.stringify(msg.id))) {
+        if (hasId(msg) && msg.method === undefined &&
+            pendingToolsList.delete(JSON.stringify(msg.id))) {
           const replacement = checkToolsList(msg);
           if (replacement) return Buffer.from(replacement, "utf8");
+        }
+        // Response to a forwarded tools/call: inspect its output.
+        if (hasId(msg) && msg.method === undefined) {
+          const key = JSON.stringify(msg.id);
+          const queue = pendingToolCalls.get(key);
+          if (queue?.length) {
+            const tool = queue.shift()!;
+            if (!queue.length) pendingToolCalls.delete(key);
+            return inspectToolResponse(msg, tool);
+          }
         }
       } catch { /* not JSON: forwarded as-is, server's problem */ }
       return null;
@@ -288,15 +434,15 @@ export function runProxy(opts: ProxyOptions): Promise<number> {
         serverBuf = serverBuf.subarray(nl + 1);
         writeToClientRaw(inspectServerLine(line) ?? line);
       }
-      if (serverBuf.length > MAX_SERVER_SCAN) {
+      if (serverBuf.length > serverScanCap()) {
         if (mustRefuseOversized()) {
-          // Chunked arrival of an unverifiable tools/list: drop the rest
-          // of the line instead of streaming it to the agent (see
-          // refuseOversizedList). Refusal is emitted at the newline so
-          // message order is preserved.
+          // Chunked arrival of an unverifiable tools/list or tools/call
+          // response: drop the rest of the line instead of streaming it
+          // to the agent. Refusal is emitted at the newline so message
+          // order is preserved.
           serverBuf = Buffer.alloc(0);
           serverDropOverflow = true;
-          pendingRefusal = refuseOversizedList();
+          pendingRefusal = refuseOversized();
         } else {
           writeToClientRaw(serverBuf);
           serverBuf = Buffer.alloc(0);
@@ -306,7 +452,13 @@ export function runProxy(opts: ProxyOptions): Promise<number> {
     });
     child.stdout!.on("end", () => {
       if (pendingRefusal) { writeToClientRaw(pendingRefusal); pendingRefusal = null; }
-      else if (serverBuf.length) { writeToClientRaw(serverBuf); serverBuf = Buffer.alloc(0); }
+      else if (serverBuf.length) {
+        // A final line without its newline still goes through the same
+        // inspection as any other — omitting "\n" must not bypass
+        // drift fingerprinting or response redaction.
+        writeToClientRaw(inspectServerLine(serverBuf) ?? serverBuf);
+        serverBuf = Buffer.alloc(0);
+      }
     });
     const onOutputError = (e: Error): void => {
       // Client went away (EPIPE): stop the server instead of crashing
@@ -348,11 +500,15 @@ export function runProxy(opts: ProxyOptions): Promise<number> {
     };
 
     /** Returns false when auditing is configured but the write failed. */
-    const audit = (call: ToolCall, verdict: Verdict, override?: string): boolean => {
+    const audit = (
+      call: ToolCall, verdict: Verdict, override?: string, findings?: ResponseFinding[],
+    ): boolean => {
       if (!opts.auditPath) return true;
       try {
         auditLog(opts.auditPath, call, verdict,
-          { ...(shadow ? { dryRun: true, shadow: true } : {}), ...(override ? { override } : {}) });
+          { ...(shadow ? { dryRun: true, shadow: true } : {}),
+            ...(override ? { override } : {}),
+            ...(findings?.length ? { findings } : {}) });
         return true;
       } catch (e) {
         log(`cannot write audit log "${opts.auditPath}": ${(e as Error).message}`);
@@ -440,6 +596,7 @@ export function runProxy(opts: ProxyOptions): Promise<number> {
           audit(call, verdict);
           if (verdict.decision !== "allow") log(`shadow: would ${verdict.decision} ${name} (${verdict.reasons.join("; ")})`);
         }
+        registerToolCall(msg, name);
         forward(msg);
         return;
       }
@@ -461,6 +618,7 @@ export function runProxy(opts: ProxyOptions): Promise<number> {
             { decision: "deny", reasons: ["audit log write failed"] });
           return;
         }
+        registerToolCall(msg, name);
         forward(msg);
       };
       if (verdict.decision === "allow") { forwardGated(); return; }

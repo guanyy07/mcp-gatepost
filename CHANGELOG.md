@@ -5,6 +5,35 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [1.1.0] - Unreleased (npm publish pending Trusted Publishing setup; npm latest is 1.0.0)
 
+- Response/output inspection: policy field `responseInspection`
+  (`true` for defaults, or an object) inspects `tools/call` results
+  before the client sees them — `content[].text`, resource text,
+  `resource_link` fields, and every string in `structuredContent`;
+  binary payloads (image/audio/blob) are sized, never scanned, and
+  JSON-RPC error responses are never rewritten. Actions: `redact`
+  (default, `[REDACTED:<rule>]` placeholders), `block` (whole response
+  refused with `-32005`), `audit` (forward + record; findings counted
+  identically across actions), `off`; per-tool rules override globals
+  and custom `{name, pattern, flags?}` patterns accumulate. Built-in
+  rules are high-confidence shapes only (PEM private keys with a real
+  body, Bearer tokens, AWS/GitHub/GitLab/Slack/Google/npm/Hugging
+  Face/Stripe keys, JWTs with a decodable JOSE header, URL credential
+  parameters/userinfo), with documented-example and filler-run
+  exemptions; UUIDs, git SHAs, publishable keys and sensitive
+  assignments deliberately do not fire on output. Optional
+  `maxTextChars` cap with truncate/block/audit oversize handling;
+  responses past the 16 MiB scan buffer are refused under redact/block
+  instead of streamed unverified. Findings audit as
+  `override:"response-*"` with `findings:[{rule,count}]` — never the
+  matched text. Unset keeps legacy pass-through (starter policy from
+  `init` enables redact); shadow mode audits and forwards the
+  original. Library: `inspectToolResult`, `BUILTIN_RESPONSE_RULES`,
+  `responseActionFor`. The audit-redaction secret shapes and the
+  response rules now share one named pattern table; audit placeholders
+  for AWS/Bearer/URL credentials gained rule names
+  (`[REDACTED:aws-access-key]`, `Bearer [REDACTED:bearer-token]`, …)
+  and JWT/PEM redaction requires the same structural checks.
+
 - Call budgets & loop circuit breaker: policy field `limits` — per
   tool-glob (or all tools) sliding-window rate (`maxCalls`/`windowMs`),
   session total (`maxSessionCalls`), and identical-repeat cap

@@ -1,0 +1,16 @@
+{
+  "allowTools": ["read_*", "list_*", "search_*", "get_*", "mint_token"],
+  "denyTools": ["exec_*", "delete_*"],
+  "denyArgPatterns": ["\\.env(?!\\.(example|sample|template|dist)($|[/\\\\\\s\"']))", "\\.ssh[/\\\\]"],
+  "responseInspection": {
+    "action": "redact",
+    "maxTextChars": 200000,
+    "patterns": [
+      { "name": "internal-id", "pattern": "INT-\\d+" }
+    ],
+    "tools": [
+      { "tool": "read_*", "action": "block" },
+      { "tool": "mint_token", "action": "off" }
+    ]
+  }
+}
