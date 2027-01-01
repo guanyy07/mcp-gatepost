@@ -1911,26 +1911,50 @@ export function ensureAuditFile(path: string): void {
 
 const AUDIT_GENESIS = "genesis";
 
+const AUDIT_TAIL_BYTES = 262_144;
+/** Upper bound for the tail window below. The proxy caps client lines
+ *  at 10MiB, so entries it writes stay well under this; the bound only
+ *  stops a corrupt or hand-crafted single-line log from making every
+ *  append allocate unbounded memory. Past it, chaining restarts from
+ *  genesis rather than guessing at a truncated entry. */
+const AUDIT_TAIL_MAX_BYTES = 32 * 1024 * 1024;
+
 /** Read the last entryHash from the audit file tail (bounded read), so each
- *  append can chain onto it without scanning a potentially huge log. */
+ *  append can chain onto it without scanning a potentially huge log.
+ *  A single entry can exceed the initial window (redaction caps each
+ *  string, not the entry: ~80 capped fields already pass 256KB), so
+ *  when the window holds only a fragment of the last entry, widen it
+ *  until the whole last line is in view. Falling back to genesis for
+ *  a merely-large entry would break the chain and make
+ *  verifyAuditChain report an untouched log as tampered. */
 function lastAuditHash(path: string): string {
   let fd: number;
   try { fd = openSync(path, "r"); } catch { return AUDIT_GENESIS; }
   try {
     const size = fstatSync(fd).size;
     if (size === 0) return AUDIT_GENESIS;
-    const len = Math.min(size, 262_144);
-    const buf = Buffer.alloc(len);
-    readSync(fd, buf, 0, len, size - len);
-    const lines = buf.toString("utf8").split("\n").filter((l) => l.trim());
-    for (let i = lines.length - 1; i >= 0; i--) {
-      try {
-        const e = JSON.parse(lines[i]) as Partial<AuditEntry>;
-        if (typeof e.entryHash === "string") return e.entryHash;
-        return AUDIT_GENESIS; // last line is a pre-chain entry: start a chain here
-      } catch { /* partial first line of the tail window: keep looking */ }
+    let len = Math.min(size, AUDIT_TAIL_BYTES);
+    for (;;) {
+      const buf = Buffer.alloc(len);
+      readSync(fd, buf, 0, len, size - len);
+      const lines = buf.toString("utf8").split("\n").filter((l) => l.trim());
+      for (let i = lines.length - 1; i >= 0; i--) {
+        try {
+          const e = JSON.parse(lines[i]) as Partial<AuditEntry>;
+          if (typeof e.entryHash === "string") return e.entryHash;
+          return AUDIT_GENESIS; // last line is a pre-chain entry: start a chain here
+        } catch {
+          // Only the first line of the window can be a truncated entry.
+          // If nothing after it parsed either, it may be the whole tail
+          // of an entry larger than the window: widen and retry instead
+          // of restarting the chain. Corrupt later lines keep the old
+          // skip-and-look-further-back behaviour.
+          if (i === 0 && len < size && len < AUDIT_TAIL_MAX_BYTES) break;
+        }
+      }
+      if (len >= size || len >= AUDIT_TAIL_MAX_BYTES) return AUDIT_GENESIS;
+      len = Math.min(size, AUDIT_TAIL_MAX_BYTES, len * 4);
     }
-    return AUDIT_GENESIS;
   } finally { closeSync(fd); }
 }
 

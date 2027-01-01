@@ -5,6 +5,19 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [1.1.0] - Unreleased (npm publish pending Trusted Publishing setup; npm latest is 1.0.0)
 
+- Fixed: an audit entry larger than 256KB broke the hash chain. The
+  append path read only the last 256KB of the audit file to find the
+  previous `entryHash`; redaction caps each argument string (4096
+  chars) but not the entry, so a call with ~80 capped fields writes a
+  >256KB line, the tail window then held only a fragment of it, and
+  the next entry chained onto `genesis` instead of its predecessor —
+  `audit-verify` reported the untouched log as tampered. The tail
+  window now widens (up to 32MiB, well past the proxy's 10MiB client
+  line cap) until the whole last entry is in view before chaining.
+  Existing logs are unaffected; a log already broken this way still
+  verifies as broken at the restart point, since the chain itself
+  records the wrong `prevHash`.
+
 - Fixed: prototype-named tools (`__proto__`, `constructor`,
   `toString`, …) broke tool fingerprinting and drift detection.
   Per-tool fingerprints were stored on a plain object, so assigning

@@ -6,7 +6,8 @@ import { dirname, join } from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 import {
-  auditLog, diffToolFingerprints, evaluateCall, fingerprintTools, hasDrift,
+  auditEntryHash, auditLog, diffToolFingerprints, evaluateCall,
+  fingerprintTools, hasDrift,
   normalizePathForPolicy, parseAuditLog, validatePolicy, verifyAuditChain,
   PolicyError, type Policy,
 } from "../src/index.js";
@@ -163,6 +164,63 @@ test("audit log is hash-chained and tampering is detected", () => {
   assert.equal(spawnSync(process.execPath, [CLI, "audit-verify", path]).status, 0);
   writeFileSync(path, readFileSync(path, "utf8").replace("b.ts", "evil.ts"));
   assert.equal(spawnSync(process.execPath, [CLI, "audit-verify", path]).status, 1);
+});
+
+test("audit chain survives an entry larger than the tail-read window", () => {
+  const dir = mkdtempSync(join(tmpdir(), "gatepost-audit-big-"));
+  const path = join(dir, "audit.jsonl");
+  const policy: Policy = { allowTools: ["read_*"] };
+  const small = { tool: "read_file", args: { path: "a.ts" } };
+  auditLog(path, small, evaluateCall(policy, small));
+  // Redaction caps each string at 4096 chars, not the entry: 80 capped
+  // fields make a >256KB audit line through the normal evaluate path.
+  const bigArgs: Record<string, string> = {};
+  for (let i = 0; i < 80; i++) bigArgs[`field${i}`] = "x".repeat(4000);
+  const big = { tool: "read_file", args: bigArgs };
+  const bigEntry = auditLog(path, big, evaluateCall(policy, big));
+  const bigLine = readFileSync(path, "utf8").split("\n")[1];
+  assert.ok(bigLine.length > 262_144,
+    `precondition: entry exceeds the old 256KB tail window (${bigLine.length})`);
+  // The next append must chain onto the big entry, not restart at
+  // genesis (which audit-verify would report as tampering).
+  const next = auditLog(path, small, evaluateCall(policy, small));
+  assert.equal(next.prevHash, bigEntry.entryHash);
+  const entries = parseAuditLog(readFileSync(path, "utf8"));
+  assert.equal(verifyAuditChain(entries), -1, "untouched log is not tampered");
+  assert.equal(spawnSync(process.execPath, [CLI, "audit-verify", path]).status, 0);
+});
+
+test("audit chain: huge pre-chain / reordered entries still chain correctly", () => {
+  const dir = mkdtempSync(join(tmpdir(), "gatepost-audit-big2-"));
+  const policy: Policy = { allowTools: ["read_*"] };
+  const small = { tool: "read_file", args: { path: "a.ts" } };
+  const blob = "y".repeat(300_000);
+
+  // A pre-chain entry larger than the window: the first chained entry
+  // after it starts at genesis, exactly as verifyAuditChain expects.
+  const prePath = join(dir, "pre.jsonl");
+  writeFileSync(prePath, JSON.stringify({
+    ts: "2026-01-01T00:00:00.000Z", tool: "read_file", decision: "allow",
+    reasons: [], args: { blob },
+  }) + "\n");
+  const first = auditLog(prePath, small, evaluateCall(policy, small));
+  assert.equal(first.prevHash, "genesis");
+  assert.equal(verifyAuditChain(parseAuditLog(readFileSync(prePath, "utf8"))), -1);
+
+  // A chained entry whose entryHash is not the last field (another
+  // writer's field order) must still be found by reading the whole
+  // last line, not by pattern-matching its tail.
+  const rePath = join(dir, "reordered.jsonl");
+  const base = {
+    v: 1 as const, ts: "2026-01-01T00:00:00.000Z", tool: "read_file",
+    decision: "allow" as const, reasons: [] as string[],
+    args: { blob }, prevHash: "genesis",
+  };
+  const entryHash = auditEntryHash(base);
+  writeFileSync(rePath, JSON.stringify({ entryHash, ...base }) + "\n");
+  const next = auditLog(rePath, small, evaluateCall(policy, small));
+  assert.equal(next.prevHash, entryHash);
+  assert.equal(verifyAuditChain(parseAuditLog(readFileSync(rePath, "utf8"))), -1);
 });
 
 test("CLI fingerprint accepts tools/list shapes", () => {
