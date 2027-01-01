@@ -32,6 +32,28 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   for illegal or unresolved policies like the other entry points.
   `check`/`proxy` behaviour is unchanged.
 
+- Lint GitHub Actions annotations: `lint --format github` prints
+  workflow-command annotations instead of the text report (error →
+  `::error`, warn → `::warning`, info → `::notice`, title carrying
+  the stable finding code, `file=` set to the policy path as given
+  so a repo-relative path attaches to the file in the PR UI), so
+  policy findings surface in the Actions log / PR checks UI. The
+  level is the finding's own severity, never `--strict`; exit codes
+  are unchanged (0/1 as before, input errors still 2 — now also
+  reported as a `::error` annotation). At most 10 annotations per
+  severity per step (GitHub's display limit); the remainder is
+  counted in one trailing `::notice` summary pointing at `--json`,
+  and a clean run emits a single `::notice`. All policy-derived
+  text (tool patterns, field paths, messages, the file path) is
+  workflow-command-escaped (`%`/CR/LF, plus `:`/`,` in property
+  values), so a crafted policy cannot forge annotations.
+  `--format text` is the explicit default; `--json` and `--format`
+  are mutually exclusive (exit 2). Library:
+  `renderLintGithubAnnotations(result, {file?, maxPerSeverity?})`,
+  `renderLintGithubErrorAnnotation(message, {file?})`, and
+  `GITHUB_ANNOTATION_LIMIT_PER_SEVERITY`. Semantics match the
+  sibling oss-signal-gate's `--format github`.
+
 - OS dialog confirmation for GUI clients: `--confirm-mode os-dialog`
   pops a native dialog on the local desktop when a call hits
   `confirmTools` — macOS `osascript` dialog, Linux `zenity`/`kdialog`

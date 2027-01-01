@@ -1712,6 +1712,138 @@ export function lintPolicy(policy: Policy): PolicyLintResult {
   return { findings: deduped, summary };
 }
 
+/**
+ * GitHub Actions workflow-command annotations for lint findings
+ * (`lint --format github`): error findings become `::error`, warn
+ * `::warning`, info `::notice`, so policy problems surface in the
+ * Actions log / PR checks UI instead of only in raw step output.
+ * The level reflects the finding's own severity, never `--strict`;
+ * the exit code alone decides whether the job goes red, exactly as
+ * with the text and JSON formats. (Same semantics as the sibling
+ * oss-signal-gate's `--format github`.)
+ *
+ * GitHub displays at most 10 annotations per severity per step;
+ * beyond that, findings are counted in one trailing `::notice`
+ * summary (pointing at `--json` for the full list) instead of being
+ * silently dropped by the runner. A clean run emits one `::notice`
+ * so "ran and found nothing" is visible in the log.
+ *
+ * All policy-derived text (tool patterns, field paths, messages,
+ * the policy file path) is escaped per the workflow-commands spec,
+ * so a crafted policy cannot forge another command or break out of
+ * a property value.
+ */
+export const GITHUB_ANNOTATION_LIMIT_PER_SEVERITY = 10;
+
+export interface LintGithubAnnotationsOptions {
+  /**
+   * Maximum annotations emitted per severity before the remainder is
+   * folded into one summary `::notice`. Default:
+   * {@link GITHUB_ANNOTATION_LIMIT_PER_SEVERITY} (10), GitHub's
+   * per-step display limit. Must be a non-negative integer; 0 folds
+   * every finding into the summary.
+   */
+  maxPerSeverity?: number;
+  /**
+   * Policy file path, emitted as the annotations' `file=` property
+   * so GitHub can attach them to that file in the PR UI. Pass a
+   * repo-relative path for attachment; an absolute path still
+   * renders in the log, it just will not match a file in the diff.
+   */
+  file?: string;
+}
+
+/**
+ * Escape a workflow-command message body: `%` first (so the escapes
+ * themselves are not re-escaped), then CR and LF. Without this,
+ * policy text could inject a newline and forge a second workflow
+ * command (e.g. a fake `::error`) into the runner log.
+ */
+const githubEscapeData = (value: string): string =>
+  value.replace(/%/g, "%25").replace(/\r/g, "%0D").replace(/\n/g, "%0A");
+/**
+ * Escape a workflow-command property value (`file=`, `title=`, …):
+ * the message-body escapes plus `:` and `,`, which delimit
+ * properties.
+ */
+const githubEscapeProperty = (value: string): string =>
+  githubEscapeData(value).replace(/:/g, "%3A").replace(/,/g, "%2C");
+
+const GITHUB_COMMAND: Record<LintSeverity, string> = {
+  error: "error",
+  warn: "warning",
+  info: "notice",
+};
+
+/** One annotation line; `file=` precedes `title=` when a file is set. */
+function githubAnnotation(
+  command: string, title: string, message: string, file?: string,
+): string {
+  // Cap the title (the finding code is ours and short, but a library
+  // caller can hand in arbitrary findings); count code points so a
+  // surrogate pair is never split.
+  const chars = Array.from(title);
+  const capped = chars.length <= 200 ? title : `${chars.slice(0, 200).join("")}…`;
+  const properties = [
+    ...(file !== undefined ? [`file=${githubEscapeProperty(file)}`] : []),
+    `title=${githubEscapeProperty(capped)}`,
+  ].join(",");
+  return `::${command} ${properties}::${githubEscapeData(message)}`;
+}
+
+/**
+ * Render a `lintPolicy` result as GitHub Actions annotations, one
+ * per line (no trailing newline). Each finding's `title` carries
+ * its stable code (`mcp-gatepost lint: <code>`); the body is the
+ * field and message, as in the text report.
+ */
+export function renderLintGithubAnnotations(
+  result: PolicyLintResult,
+  options: LintGithubAnnotationsOptions = {},
+): string {
+  const limit = options.maxPerSeverity ?? GITHUB_ANNOTATION_LIMIT_PER_SEVERITY;
+  if (!Number.isInteger(limit) || limit < 0)
+    throw new RangeError(`maxPerSeverity must be a non-negative integer, got ${limit}`);
+  if (!result.findings.length)
+    return githubAnnotation("notice", "mcp-gatepost lint",
+      "mcp-gatepost lint: no findings — policy is clean.", options.file);
+  const shown: Record<LintSeverity, number> = { error: 0, warn: 0, info: 0 };
+  const hidden: Record<LintSeverity, number> = { error: 0, warn: 0, info: 0 };
+  const lines: string[] = [];
+  for (const f of result.findings) {
+    if (shown[f.severity] >= limit) { hidden[f.severity]++; continue; }
+    shown[f.severity]++;
+    lines.push(githubAnnotation(GITHUB_COMMAND[f.severity],
+      `mcp-gatepost lint: ${f.code}`,
+      `${f.field ? `${f.field}: ` : ""}${f.message}`, options.file));
+  }
+  const parts = (Object.keys(hidden) as LintSeverity[])
+    .filter((s) => hidden[s] > 0)
+    .map((s) => `${hidden[s]} more ${s} finding(s)`);
+  if (parts.length)
+    lines.push(githubAnnotation("notice", "mcp-gatepost lint",
+      `mcp-gatepost lint: ${parts.join(", ")} not shown (GitHub displays ` +
+        `at most ${limit} annotations per severity per step); ` +
+        "re-run with --json for the full list."));
+  return lines.join("\n");
+}
+
+/**
+ * Render one lint input/usage error (unreadable file, bad JSON,
+ * illegal policy, unselected server, …) as a `::error` annotation,
+ * so `--format github` reports the failure in the Actions UI too —
+ * the exit code is still 2, exactly as with the other formats. The
+ * message is escaped like any other policy-derived text: it can
+ * contain the file path and policy keys.
+ */
+export function renderLintGithubErrorAnnotation(
+  message: string,
+  options: { file?: string } = {},
+): string {
+  return githubAnnotation("error", "mcp-gatepost lint",
+    `mcp-gatepost lint: ${message}`, options.file);
+}
+
 /** Audit-safe detail about one confirmation attempt. `detail` is a
  *  fixed code (e.g. "invalid-response", "network-error",
  *  "missing-secret", "dialog-unavailable"), never free text from the

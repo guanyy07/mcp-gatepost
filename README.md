@@ -570,6 +570,7 @@ mcp-gatepost init [path] [--force]
 mcp-gatepost check <policy.json> <call.json | -> [--audit audit.jsonl]
                    [--server-name <name>]
 mcp-gatepost lint <policy.json> [--server-name <name>] [--json] [--strict]
+                   [--format text|github]
 mcp-gatepost proxy --policy <policy.json> [--audit audit.jsonl]
                    [--shadow] [--confirm-mode deny|prompt|webhook|os-dialog|allow]
                    [--confirm-timeout <seconds>]
@@ -617,6 +618,29 @@ mcp-gatepost lint policy.json --strict   # fail the build on warnings
 mcp-gatepost lint policy.json --json     # {"findings":[...],"summary":{...}}
 ```
 
+In GitHub Actions, `--format github` prints workflow-command
+annotations instead of the text report, so findings land in the
+Actions log and PR checks UI (pass a repo-relative policy path and
+they attach to that file in the diff):
+
+```bash
+$ mcp-gatepost lint policy.json --format github
+::warning file=policy.json,title=mcp-gatepost lint%3A no-allowlist::allowTools: allowTools is not set: every tool that is not explicitly denied is allowed by default, including tools the server adds later. Set allowTools to the tools this server should expose (least privilege).
+```
+
+`error` findings become `::error`, `warn` `::warning`, `info`
+`::notice` — the level is the finding's own severity, never
+`--strict`; the exit code alone decides whether the job goes red,
+exactly as with the other formats. GitHub displays at most 10
+annotations per severity per step, so anything beyond that is
+counted in one trailing `::notice` summary (re-run with `--json`
+for the full list), and a clean run emits a single `::notice`.
+Input errors (missing file, bad JSON, illegal policy, unselected
+server) become a `::error` annotation, still exit `2`. All
+policy-derived text is workflow-command-escaped, so a crafted
+policy cannot forge annotations. `--json` and `--format` are
+mutually exclusive.
+
 A multi-server policy requires `--server-name <name>` and lints the
 merged effective policy for that server (the shared defaults alone are
 never linted silently; an unknown name, or a name for a flat policy,
@@ -648,7 +672,10 @@ quiet, and glob semantics match the engine exactly (confirm
 
 Library: `lintPolicy(policy)` returns `{ findings, summary }` and
 throws `PolicyError` for an illegal or unresolved multi-server policy,
-exactly like the other entry points.
+exactly like the other entry points. `renderLintGithubAnnotations(result,
+{ file?, maxPerSeverity? })` renders the `--format github` output
+(and `renderLintGithubErrorAnnotation(message, { file? })` the
+input-error `::error`).
 
 - **`proxy`** enforces live. Denied calls never reach the server; the
   client gets a JSON-RPC error (`-32001`, with `data.decision`/`reasons`).
@@ -825,8 +852,9 @@ from `mcp-gatepost/os-dialog`, and the audit report viewer
 block decision; input never mutated). Multi-server policies resolve
 with `resolvePolicy(policy, serverName)` (fail-closed merge, above),
 `parsePolicyJson(text)` parses a policy file rejecting duplicate
-keys, and `lintPolicy(policy)` statically lints a resolved policy
-(findings + summary, above).
+keys, `lintPolicy(policy)` statically lints a resolved policy
+(findings + summary, above), and `renderLintGithubAnnotations`
+renders lint findings as GitHub Actions annotations.
 
 ## Demo (reproducible)
 

@@ -2,7 +2,8 @@
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import {
   auditLog, auditToTraceJsonl, ensureAuditFile, evaluateCall, fingerprintTools,
-  lintPolicy, parseAuditLog, parsePolicyJson, resolvePolicy, validatePolicy,
+  lintPolicy, parseAuditLog, parsePolicyJson, renderLintGithubAnnotations,
+  renderLintGithubErrorAnnotation, resolvePolicy, validatePolicy,
   verifyAuditChain, PolicyError, EXAMPLE_POLICY,
   type McpToolDef, type Policy, type PolicyLintResult, type ToolCall,
 } from "./index.js";
@@ -26,12 +27,19 @@ Usage:
       Exit codes: 0 allow, 1 deny, 3 confirm, 2 usage/policy error.
 
   mcp-gatepost lint <policy.json> [--server-name <name>] [--json] [--strict]
+                   [--format text|github]
       Statically lint a policy for legal-but-dangerous or contradictory
       settings (no allowlist, allow/confirm entries shadowed by deny,
       unreachable argConstraints/limits, drift only warned about,
       response inspection off/audit-only, ...). Read-only: no server
       is started, no network request is made. A multi-server policy
       requires --server-name and lints the merged effective policy.
+      --format github prints GitHub Actions annotations instead of
+      text (error -> ::error, warn -> ::warning, info -> ::notice,
+      at most 10 per severity plus a summary; input errors become
+      ::error) so findings land in the Actions log / PR checks UI;
+      pass a repo-relative policy path to attach them to the file.
+      --json and --format are mutually exclusive.
       Exit codes: 0 no findings / info only (warnings too, unless
       --strict), 1 error findings or warnings under --strict (use in
       CI), 2 usage/policy error.
@@ -132,17 +140,20 @@ function fail(message: string): never {
  * name for a flat policy all refuse to start instead of silently
  * applying the shared defaults to the wrong server.
  */
-function loadPolicy(path: string, serverName?: string): Policy {
+function loadPolicy(
+  path: string, serverName?: string,
+  failWith: (message: string) => never = fail,
+): Policy {
   let raw: string;
   try { raw = readFileSync(path, "utf8"); }
-  catch (e) { fail(`cannot read policy file "${path}": ${(e as Error).message}`); }
+  catch (e) { failWith(`cannot read policy file "${path}": ${(e as Error).message}`); }
   try {
     const policy = validatePolicy(parsePolicyJson(raw!));
     return policy.servers !== undefined || serverName !== undefined
       ? resolvePolicy(policy, serverName)
       : policy;
   } catch (e) {
-    if (e instanceof PolicyError) fail(`${path}: ${e.message}`);
+    if (e instanceof PolicyError) failWith(`${path}: ${e.message}`);
     throw e;
   }
 }
@@ -164,16 +175,22 @@ function formatLintResult(result: PolicyLintResult): string {
 }
 
 /** flagValue, but a repeated flag is an error instead of first-wins. */
-function singleFlagValue(args: string[], flag: string): string | undefined {
+function singleFlagValue(
+  args: string[], flag: string,
+  failWith: (message: string) => never = fail,
+): string | undefined {
   if (args.filter((a) => a === flag).length > 1)
-    fail(`${flag} may be given only once`);
-  return flagValue(args, flag);
+    failWith(`${flag} may be given only once`);
+  return flagValue(args, flag, failWith);
 }
 
-function flagValue(args: string[], flag: string): string | undefined {
+function flagValue(
+  args: string[], flag: string,
+  failWith: (message: string) => never = fail,
+): string | undefined {
   const i = args.indexOf(flag);
   if (i === -1) return undefined;
-  if (!args[i + 1] || args[i + 1].startsWith("--")) fail(`${flag} requires a value`);
+  if (!args[i + 1] || args[i + 1].startsWith("--")) failWith(`${flag} requires a value`);
   return args[i + 1];
 }
 
@@ -240,23 +257,44 @@ async function main(): Promise<void> {
   }
 
   if (cmd === "lint") {
-    const usage = "usage: mcp-gatepost lint <policy.json> [--server-name <name>] [--json] [--strict]";
+    const usage = "usage: mcp-gatepost lint <policy.json> [--server-name <name>] " +
+      "[--json] [--strict] [--format text|github]";
     const [, policyPath] = args;
     if (!policyPath || policyPath.startsWith("--")) fail(usage);
+    // Resolve --format first: once github output is established,
+    // every later failure is reported as a ::error annotation (still
+    // exit 2) so it lands in the Actions UI, not only in raw logs.
+    // A bad/conflicting --format itself fails plainly on stderr —
+    // the output format is exactly what is in dispute there.
+    const format = singleFlagValue(args, "--format");
+    if (format !== undefined && format !== "text" && format !== "github")
+      fail(`--format must be "text" or "github", got "${format}"` +
+        (format === "json" ? " (use --json for JSON output)" : ""));
+    if (format !== undefined && args.includes("--json"))
+      fail("--json and --format are mutually exclusive (pick one output format)");
+    const lintFail = (message: string): never => {
+      if (format !== "github") fail(message);
+      process.stdout.write(
+        renderLintGithubErrorAnnotation(message, { file: policyPath }) + "\n");
+      process.exit(2);
+    };
     // Strict: a typo'd flag must not be silently ignored.
     for (let i = 2; i < args.length; i++) {
-      if (args[i] === "--server-name") { i++; continue; }
+      if (args[i] === "--server-name" || args[i] === "--format") { i++; continue; }
       if (args[i] === "--json" || args[i] === "--strict") continue;
-      fail(`unknown lint argument "${args[i]}" (${usage})`);
+      lintFail(`unknown lint argument "${args[i]}" (${usage})`);
     }
-    const serverName = singleFlagValue(args, "--server-name");
+    const serverName = singleFlagValue(args, "--server-name", lintFail);
     // Same loading path as check: missing file, bad JSON, duplicate
     // keys, an illegal policy, or an unselected/unknown server all
     // fail with exit 2 before any linting happens.
-    const policy = loadPolicy(policyPath, serverName);
+    const policy = loadPolicy(policyPath, serverName, lintFail);
     const result = lintPolicy(policy);
     if (args.includes("--json")) {
       console.log(JSON.stringify(result, null, 2));
+    } else if (format === "github") {
+      process.stdout.write(
+        renderLintGithubAnnotations(result, { file: policyPath }) + "\n");
     } else {
       process.stdout.write(formatLintResult(result));
     }
