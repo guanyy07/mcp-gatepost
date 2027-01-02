@@ -445,3 +445,43 @@ test("proxy: shadow mode forwards everything, audits would-deny + drift", async 
     "unpinned mid-session drift is still detected + audited in shadow");
   assert.match(h.stderr(), /shadow mode/);
 });
+
+test("proxy: batch-wrapped server responses get the same drift + inspection checks", async () => {
+  // A server answering in JSON-RPC batch arrays (legal pre-2025-06 MCP)
+  // must not smuggle a drifted tools/list or an unredacted tool result
+  // past the checks a bare response gets.
+  const pins = fingerprintTools([
+    { name: "read_file", description: "Read a file", inputSchema: { type: "object" } },
+    { name: "write_file", description: "Write a file", inputSchema: { type: "object" } },
+    { name: "exec_shell", description: "Run a command", inputSchema: { type: "object" } },
+  ]);
+  const h = startProxy(
+    { allowTools: ["read_file"], pinnedTools: pins.tools, pinnedToolsListHash: pins.hash,
+      responseInspection: true },
+    [], { FAKE_SERVER_RUGPULL: "1", FAKE_SERVER_BATCH: "1" });
+  h.send(list(1));
+  const first = await h.next();
+  assert.ok(Array.isArray(first), "batch envelope preserved");
+  assert.equal(first[0].result.tools.length, 3, "pinned list passes inside a batch");
+  h.send({ jsonrpc: "2.0", id: 2, method: "tools/call",
+    params: { name: "read_file", arguments: { fixture: "leak-text" } } });
+  const leaked = await h.next();
+  assert.ok(Array.isArray(leaked));
+  const text = leaked[0].result.content[0].text as string;
+  assert.match(text, /\[REDACTED:aws-access-key\]/,
+    "secret inside a batch response is redacted");
+  assert.doesNotMatch(text, /AKIA[0-9A-Z]{16}/, "raw secret must not reach the client");
+  h.send(list(3));
+  const drifted = await h.next();
+  assert.ok(Array.isArray(drifted));
+  assert.equal(drifted[0].error.code, -32003,
+    "drifted list inside a batch is refused, not forwarded");
+  h.send(call(4, "read_file"));
+  const blocked = await h.next();
+  assert.equal(blocked.error.code, -32003, "calls denied after batch-carried drift");
+  await h.close();
+  const audit = parseAuditLog(readFileSync(h.audit, "utf8"));
+  assert.ok(audit.some((a) => a.override === "response-redacted"));
+  assert.ok(audit.some((a) => a.tool === "(tools/list)" && a.override === "tool-drift"));
+  assert.equal(verifyAuditChain(audit), -1);
+});

@@ -649,8 +649,9 @@ export function runProxy(opts: ProxyOptions): Promise<number> {
           log("server message too large to inspect; if it was a tools/call response, response inspection was skipped for it (audit/shadow/off mode)");
         return null;
       }
-      try {
-        const msg = JSON.parse(line.toString("utf8")) as JsonRpcMessage;
+      // One server message: returns the replacement object when drift
+      // refusal or response inspection rewrites it, else null.
+      const inspectServerMessage = (msg: JsonRpcMessage): unknown => {
         if (typeof msg.method === "string" && hasId(msg))
           log(`server-initiated request "${msg.method}" forwarded (not policy-gated; ` +
             `governed by the capabilities the client declared)`);
@@ -660,7 +661,7 @@ export function runProxy(opts: ProxyOptions): Promise<number> {
         if (pendingList) {
           pendingToolsList.delete(JSON.stringify(msg.id));
           const replacement = checkToolsList(msg, pendingList);
-          if (replacement) return Buffer.from(replacement, "utf8");
+          if (replacement) return JSON.parse(replacement) as unknown;
         }
         // Response to a forwarded tools/call: inspect its output.
         if (hasId(msg) && msg.method === undefined) {
@@ -669,8 +670,49 @@ export function runProxy(opts: ProxyOptions): Promise<number> {
           if (queue?.length) {
             const tool = queue.shift()!;
             if (!queue.length) pendingToolCalls.delete(key);
-            return inspectToolResponse(msg, tool);
+            const replacement = inspectToolResponse(msg, tool);
+            if (replacement) return JSON.parse(replacement.toString("utf8")) as unknown;
           }
+        }
+        return null;
+      };
+      try {
+        const parsed = JSON.parse(line.toString("utf8")) as unknown;
+        // Batch arrays: inspect every element, exactly as client
+        // batches are gated element-wise. A server that wraps its
+        // response in a batch (legal JSON-RPC, and MCP before batching
+        // was removed) must not smuggle a drifted tools/list or an
+        // unredacted tool result past the checks a bare response gets.
+        // Nested arrays are invalid JSON-RPC, but recursing costs
+        // nothing and a lenient client might flatten them. The batch
+        // is re-serialized only when an element was replaced; an
+        // untouched batch forwards byte-for-byte like any other line.
+        const inspectBatch = (arr: unknown[]): { changed: boolean; out: unknown[] } => {
+          let changed = false;
+          const out = arr.map((el) => {
+            if (Array.isArray(el)) {
+              const sub = inspectBatch(el);
+              if (sub.changed) changed = true;
+              return sub.out;
+            }
+            if (isPlainObject(el)) {
+              const replacement = inspectServerMessage(el as JsonRpcMessage);
+              if (replacement !== null) { changed = true; return replacement; }
+            }
+            return el;
+          });
+          return { changed, out };
+        };
+        if (Array.isArray(parsed)) {
+          const batch = inspectBatch(parsed);
+          return batch.changed
+            ? Buffer.from(JSON.stringify(batch.out) + "\n", "utf8")
+            : null;
+        }
+        if (isPlainObject(parsed)) {
+          const replacement = inspectServerMessage(parsed as JsonRpcMessage);
+          if (replacement !== null)
+            return Buffer.from(JSON.stringify(replacement) + "\n", "utf8");
         }
       } catch { /* not JSON: forwarded as-is, server's problem */ }
       return null;

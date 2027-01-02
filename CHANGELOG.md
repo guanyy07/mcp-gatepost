@@ -5,6 +5,19 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [1.1.0] - Unreleased (npm publish pending Trusted Publishing setup; npm latest is 1.0.0)
 
+- Fixed (security): a server could bypass tool-drift detection and
+  response inspection by wrapping its responses in a JSON-RPC batch
+  array. Client batches were already gated element-wise, but the
+  server-to-client path only recognized bare response objects, so
+  `[{…tools/call result with a leaked secret…}]` was forwarded
+  unredacted (and a batch-carried drifted `tools/list` unrefused) to
+  any client that still accepts batch responses (legal JSON-RPC, and
+  MCP before batching was removed). Batch elements — nested arrays
+  included — now go through the same per-message checks as bare
+  responses; the batch is re-serialized only when an element is
+  replaced (drift refusal, redaction, response block), and an
+  untouched batch still forwards byte-for-byte.
+
 - Fixed (security): Windows-disguised dot segments escaped
   `allowPaths`. Lexical normalization treated `.. `, `.. .` and `...`
   as ordinary directory names, so `src/.. /secret.txt` passed an

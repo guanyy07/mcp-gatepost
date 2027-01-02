@@ -7,7 +7,11 @@ import readline from "node:readline";
 import { appendFileSync } from "node:fs";
 
 const logPath = process.env.FAKE_SERVER_LOG;
-const send = (msg) => process.stdout.write(JSON.stringify(msg) + "\n");
+// FAKE_SERVER_BATCH=1: wrap every response in a JSON-RPC batch array,
+// as pre-2025-06 MCP servers could — the proxy must inspect batch
+// elements exactly like bare responses, not wave the envelope through.
+const send = (msg) => process.stdout.write(
+  JSON.stringify(process.env.FAKE_SERVER_BATCH === "1" ? [msg] : msg) + "\n");
 
 let listCount = 0;
 const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
