@@ -1329,6 +1329,25 @@ function compilePattern(src: string): RegExp {
 /** Lexically normalize a path for prefix comparison (no filesystem access,
  *  so no symlink resolution — see ArgConstraint.allowPaths). */
 export function normalizePathForPolicy(value: string): string {
+  return normalizePath(value, false);
+}
+
+/**
+ * Win32 strips trailing dots/spaces from each path component, so a
+ * segment like `.. `, `.. .` or `...` — an ordinary name to the
+ * lexical normalizer above — is parent-directory traversal (or an
+ * empty component) to a Windows downstream tool. `src/.. /secret`
+ * therefore passed an `allowPaths: ["src"]` check while resolving
+ * outside `src` on Windows, the same parser differential the
+ * backslash handling already guards against. With
+ * `disguisedDotSegments`, such all-dots/spaces segments (other than
+ * exact `.`/`..`) are read as `..`, the worst-case interpretation;
+ * `pathAllowed` requires the value to be inside the prefixes under
+ * BOTH readings, so neither a POSIX tool (where `...` is a real
+ * directory name) nor a Windows tool can be handed a path the other
+ * reading would place outside the allowlist.
+ */
+function normalizePath(value: string, disguisedDotSegments: boolean): string {
   const unified = value.replace(/\\/g, "/");
   const drive = /^[a-zA-Z]:/.exec(unified)?.[0] ?? "";
   const rest = drive ? unified.slice(2) : unified;
@@ -1336,7 +1355,7 @@ export function normalizePathForPolicy(value: string): string {
   const out: string[] = [];
   for (const seg of rest.split("/")) {
     if (seg === "" || seg === ".") continue;
-    if (seg === "..") {
+    if (seg === ".." || (disguisedDotSegments && /^\.+[ .]*$/.test(seg))) {
       if (out.length && out[out.length - 1] !== "..") out.pop();
       else if (!absolute) out.push("..");
       continue;
@@ -1347,12 +1366,12 @@ export function normalizePathForPolicy(value: string): string {
 }
 
 function pathAllowed(value: string, prefixes: string[]): boolean {
-  const v = normalizePathForPolicy(value);
-  return prefixes.some((raw) => {
+  const variants = [normalizePath(value, false), normalizePath(value, true)];
+  return variants.every((v) => prefixes.some((raw) => {
     const p = normalizePathForPolicy(raw.replace(/\/\*\*$/, ""));
     if (p === ".") return !v.startsWith("/") && !/^[a-zA-Z]:/.test(v) && v !== ".." && !v.startsWith("../");
     return v === p || v.startsWith(p.endsWith("/") ? p : `${p}/`);
-  });
+  }));
 }
 
 function domainAllowed(value: string, domains: string[]): boolean {

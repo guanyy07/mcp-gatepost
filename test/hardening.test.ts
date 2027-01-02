@@ -45,6 +45,40 @@ test("argConstraints: path allowlist with lexical normalization", () => {
   assert.equal(normalizePathForPolicy("a/./b/../c"), "a/c");
 });
 
+test("argConstraints: Windows-disguised dot segments cannot escape allowPaths", () => {
+  // Win32 strips trailing dots/spaces per component, so ".. ", ".. ."
+  // and "..." are parent traversal to a Windows downstream tool while
+  // looking like ordinary names lexically. Each of these resolved
+  // outside "src" on Windows yet used to pass the allowlist.
+  for (const path of [
+    "src/.. /secret.txt",
+    "src/.. ./secret.txt",
+    "src/.../secret.txt",
+    "src\\.. \\secret.txt",
+    "src/sub/.. /.. /secret.txt",
+  ]) assert.equal(verdict("read_file", { path }).decision, "deny", JSON.stringify(path));
+  // The "." (cwd) prefix is not a loophole either: ".. /x" is "../x"
+  // under the Windows reading.
+  const cwd: Policy = {
+    allowTools: ["read_*"],
+    argConstraints: [{ tool: "read_*", arg: "path", required: true, allowPaths: ["."] }],
+  };
+  const cv = (path: string) => evaluateCall(cwd, { tool: "read_file", args: { path } });
+  assert.equal(cv("notes.txt").decision, "allow");
+  assert.equal(cv(".. /secret.txt").decision, "deny");
+  // Not a blanket ban: a disguised segment whose worst-case (parent)
+  // reading still lands inside the prefix stays allowed, as do
+  // ordinary dotted names.
+  const wide: Policy = {
+    allowTools: ["read_*"],
+    argConstraints: [{ tool: "read_*", arg: "path", required: true, allowPaths: ["a"] }],
+  };
+  const wv = (path: string) => evaluateCall(wide, { tool: "read_file", args: { path } });
+  assert.equal(wv("a/b/.../c.txt").decision, "allow", "both readings stay under a/");
+  assert.equal(wv("a/.hidden/file.txt").decision, "allow");
+  assert.equal(wv("a/file..txt").decision, "allow");
+});
+
 test("argConstraints: domain allowlist, wildcard, userinfo rejected", () => {
   assert.equal(verdict("fetch_url", { url: "https://api.example.com/x" }).decision, "allow");
   assert.equal(verdict("fetch_url", { url: "https://api.example.com:443/x" }).decision, "allow", "explicit default port");

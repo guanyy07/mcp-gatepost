@@ -5,6 +5,19 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [1.1.0] - Unreleased (npm publish pending Trusted Publishing setup; npm latest is 1.0.0)
 
+- Fixed (security): Windows-disguised dot segments escaped
+  `allowPaths`. Lexical normalization treated `.. `, `.. .` and `...`
+  as ordinary directory names, so `src/.. /secret.txt` passed an
+  `allowPaths: ["src"]` constraint — but Win32 strips trailing
+  dots/spaces from each component, so a Windows downstream tool
+  resolves that segment as parent-directory traversal and reads
+  outside `src` (likewise `.. /x` against a `"."` cwd prefix). A
+  value must now stay inside the prefixes under both the lexical
+  reading and the worst-case Windows reading (all-dots/spaces
+  segments as `..`); a disguised segment whose parent reading still
+  lands inside the prefix, and ordinary dotted names (`.hidden`,
+  `file..txt`), are unaffected.
+
 - Fixed (security): a shape-confused nested argument silently skipped
   its `argConstraints` entry. Dotted-path traversal treated "present
   but the wrong shape" as "missing": against a `files.*.path`

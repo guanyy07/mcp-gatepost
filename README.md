@@ -438,7 +438,11 @@ must satisfy every allowlist present (see
 - `allowPaths`: lexical normalization only (`\\` → `/`, `.`/`..` resolved
   without touching the filesystem); the value must equal a prefix or live
   under it, so `src/../../etc/passwd` and `src2/x` are denied and relative
-  prefixes never match absolute paths. Symlinks are **not** resolved —
+  prefixes never match absolute paths. All-dots/spaces segments (`.. `,
+  `...`) must also stay inside under the Windows reading, where Win32
+  strips trailing dots/spaces per component and such a segment is parent
+  traversal — `src/.. /secret` is denied, not waved through as a funny
+  directory name. Symlinks are **not** resolved —
   pair with a server that confines its own root.
 - `allowDomains`: exact hostname or `*.example.com` (subdomains, not the
   apex). Values must be **https URLs on the default port** (an explicit
