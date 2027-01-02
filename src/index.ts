@@ -70,11 +70,13 @@ export interface Policy {
    */
   limits?: CallLimit[];
   /**
-   * Response/output inspection for `tools/call` results (proxy only).
+   * Response/output inspection for `tools/call` responses (proxy only).
    * The request policy cannot stop an allowed tool from *returning* a
    * secret (read_file on a config the allowlist permitted, a search
-   * result quoting a leaked token, …), so the proxy can inspect result
-   * text before the client — and therefore the model — sees it.
+   * result quoting a leaked token, an upstream failure echoing a key
+   * in its JSON-RPC error message, …), so the proxy can inspect
+   * result and error text before the client — and therefore the
+   * model — sees it.
    * `true` enables the defaults (built-in high-confidence secret
    * shapes, action `"redact"`); an object tunes it (see
    * ResponseInspection). Unset/`false` (the default) leaves responses
@@ -2548,8 +2550,10 @@ const MAX_INSPECT_STRING = 8 * 1024 * 1024;
 
 /**
  * Inspect one `tools/call` result object (the JSON-RPC `result`, not
- * the envelope; JSON-RPC `error` responses are never rewritten — the
- * proxy forwards them untouched). Inspected text: `content[].text`,
+ * the envelope; for a JSON-RPC `error` response use
+ * `inspectToolError` — the proxy applies both, since an error
+ * message reaches the model just as surely as result text).
+ * Inspected text: `content[].text`,
  * `content[].resource.text`, `resource_link` uri/name/description, and
  * every string (keys included) inside `structuredContent`. Binary
  * payloads (`image`/`audio` data, `resource.blob`) are skipped and
@@ -2687,6 +2691,65 @@ export function inspectToolResult(
     base.result = newResult;
   }
   return base;
+}
+
+/** Outcome of inspecting one `tools/call` JSON-RPC `error` object. */
+export interface InspectedError {
+  /** Effective action for this tool after per-tool overrides. */
+  action: ResponseAction;
+  /** True when the error must not reach the client as-is (same
+   *  fail-closed rules as `InspectedResult.blocked`). */
+  blocked: boolean;
+  /** True when `error` differs from the input (redaction/truncation). */
+  changed: boolean;
+  findings: ResponseFinding[];
+  /** Characters omitted by truncation across all text fields. */
+  truncatedChars: number;
+  /** True when a bound stopped the scan early; under redact/block
+   *  this blocks rather than forwarding a partially-inspected error. */
+  scanTruncated: boolean;
+  /** Unusable custom patterns. Non-empty implies blocked unless audit. */
+  errors: string[];
+  /** The error to forward. Same reference as the input when nothing
+   *  changed or the action is audit/off/block (the proxy withholds
+   *  the original entirely when `blocked`). */
+  error: unknown;
+}
+
+/**
+ * Inspect one `tools/call` JSON-RPC `error` object (`{code, message,
+ * data?}`) under the same rule as the result. An error response is
+ * not a safe channel around response inspection: clients surface
+ * `error.message` (and often `error.data`) to the model, and upstream
+ * failures routinely echo credentials in them ("upstream failed with
+ * key …"), so forwarding errors unexamined would let any allowed
+ * tool leak exactly what `redact`/`block` exists to stop by failing
+ * instead of returning. Every string in the error — message, nested
+ * `data`, keys included — is scanned with the same patterns, caps,
+ * and fail-closed bounds as `structuredContent`; the numeric `code`
+ * and other non-string fields pass through, so a redacted error
+ * keeps its shape and the client still sees a proper JSON-RPC error.
+ * The input is never mutated.
+ */
+export function inspectToolError(
+  policy: Policy, tool: string, error: unknown,
+): InspectedError {
+  // Route through inspectToolResult's structuredContent walker so the
+  // error payload gets byte-identical rules, counting, truncation,
+  // and scan bounds as result text — the two channels must not drift.
+  const inspected = inspectToolResult(policy, tool, { structuredContent: error });
+  return {
+    action: inspected.action,
+    blocked: inspected.blocked,
+    changed: inspected.changed,
+    findings: inspected.findings,
+    truncatedChars: inspected.truncatedChars,
+    scanTruncated: inspected.scanTruncated,
+    errors: inspected.errors,
+    error: inspected.changed
+      ? (inspected.result as { structuredContent: unknown }).structuredContent
+      : error,
+  };
 }
 
 /** Effective response-inspection action for a tool ("off" when absent). */

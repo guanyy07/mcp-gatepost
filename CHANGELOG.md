@@ -5,6 +5,26 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [1.1.0] - Unreleased (npm publish pending Trusted Publishing setup; npm latest is 1.0.0)
 
+- Fixed (security): JSON-RPC `error` responses bypassed response
+  inspection entirely. Only `result` payloads were inspected, so an
+  allowed tool whose upstream failure echoed a credential —
+  `{"error":{"code":-32603,"message":"upstream failed with key
+  AKIA…","data":{…}}}` — forwarded the secret to the client (and
+  therefore the model) unredacted even under
+  `responseInspection: { "action": "block" }`: a tool could leak by
+  failing what redact/block stopped it returning. Error responses
+  now go through the same inspection as results (every string in
+  `error.message` and nested `error.data`, keys included, same
+  per-tool action, custom patterns, caps, and fail-closed scan
+  bounds; a malformed response carrying both `result` and `error`
+  gets both inspected). `redact` preserves the error `code`/shape
+  with matches replaced, `block` replaces the response with
+  `-32005`, `audit`/shadow record findings and forward the original,
+  and findings audit rule names/counts only, as before. Library:
+  new `inspectToolError(policy, tool, error)` alongside
+  `inspectToolResult`. Policies without `responseInspection` (or a
+  per-tool `"off"`) are unchanged.
+
 - Fixed (security): a server could bypass tool-drift detection and
   response inspection by wrapping its responses in a JSON-RPC batch
   array. Client batches were already gated element-wise, but the
@@ -284,7 +304,8 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   before the client sees them — `content[].text`, resource text,
   `resource_link` fields, and every string in `structuredContent`;
   binary payloads (image/audio/blob) are sized, never scanned, and
-  JSON-RPC error responses are never rewritten. Actions: `redact`
+  JSON-RPC error responses are inspected the same way (see the fix
+  above). Actions: `redact`
   (default, `[REDACTED:<rule>]` placeholders), `block` (whole response
   refused with `-32005`), `audit` (forward + record; findings counted
   identically across actions), `off`; per-tool rules override globals
@@ -301,10 +322,11 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   `override:"response-*"` with `findings:[{rule,count}]` — never the
   matched text. Unset keeps legacy pass-through (starter policy from
   `init` enables redact); shadow mode audits and forwards the
-  original. Library: `inspectToolResult`, `BUILTIN_RESPONSE_RULES`,
-  `responseActionFor`. The audit-redaction secret shapes and the
-  response rules now share one named pattern table; audit placeholders
-  for AWS/Bearer/URL credentials gained rule names
+  original. Library: `inspectToolResult`, `inspectToolError`,
+  `BUILTIN_RESPONSE_RULES`, `responseActionFor`. The audit-redaction
+  secret shapes and the response rules now share one named pattern
+  table; audit placeholders for AWS/Bearer/URL credentials gained
+  rule names
   (`[REDACTED:aws-access-key]`, `Bearer [REDACTED:bearer-token]`, …)
   and JWT/PEM redaction requires the same structural checks.
 

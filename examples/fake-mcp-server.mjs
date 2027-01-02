@@ -88,8 +88,12 @@ rl.on("line", (line) => {
         { type: "image", data: fakeAws, mimeType: "image/png" },
       ]}});
     } else if (fixture === "error") {
+      // Error channel: message and nested data both carry a secret
+      // shape — response inspection must cover errors, not just
+      // results, or a tool leaks by failing instead of returning.
       send({ jsonrpc: "2.0", id, error: { code: -32603,
-        message: `upstream failed with key ${fakeAws}` } });
+        message: `upstream failed with key ${fakeAws}`,
+        data: { detail: `deploy token ${fakeGh}`, retryable: false } } });
     } else if (fixture === "big") {
       send({ jsonrpc: "2.0", id, result: { content: [
         { type: "text", text: "x".repeat(5000) },

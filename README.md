@@ -511,11 +511,18 @@ that is unusable at runtime fails closed (block under redact/block).
 
 What is inspected: `content[].text`, `content[].resource.text`,
 `resource_link` uri/name/description, and every string (keys included)
-inside `structuredContent`. Binary payloads (`image`/`audio` data,
+inside `structuredContent`. JSON-RPC `error` responses are inspected
+the same way — every string in `error.message` and nested
+`error.data`, keys included, under the same action — because clients
+surface error messages to the model and upstream failures routinely
+echo credentials in them; a tool must not leak by failing what
+`redact`/`block` stops it returning. (A redacted error keeps its
+`code` and shape; `block` replaces it with `-32005` like a blocked
+result.) Binary payloads (`image`/`audio` data,
 `resource.blob`) are **never regex-scanned** — base64 is not text and
 scanning it only false-positives inside legitimate media; their size
-is noted in the audit entry instead. JSON-RPC `error` responses are
-never rewritten, and other result fields (`_meta`, …) pass through.
+is noted in the audit entry instead. Other result fields (`_meta`, …)
+pass through.
 
 Built-in rules are deliberately only high-confidence shapes, because a
 false positive on output destroys data the agent asked for:
@@ -549,7 +556,8 @@ decision. Findings are audited as `override: "response-redacted"` /
 `"response-blocked"` / `"response-audit"` / `"response-truncated"`
 with a `findings: [{rule, count}]` field — rule names and counts only,
 never the matched secret. Library: `inspectToolResult(policy, tool,
-result)`, `BUILTIN_RESPONSE_RULES`.
+result)`, `inspectToolError(policy, tool, error)`,
+`BUILTIN_RESPONSE_RULES`.
 
 ### Rug-pull detection (tool fingerprint pins)
 
@@ -876,8 +884,9 @@ const verdict = evaluateCall(policy, { tool: "read_file", args: { path: "a.ts" }
 from `mcp-gatepost/os-dialog`, and the audit report viewer
 (`parseAuditLogLenient` / `buildAuditReport` / `formatAuditReport` /
 `renderAuditReportHtml`) from `mcp-gatepost/report`. Response inspection is available standalone as
-`inspectToolResult(policy, tool, result)` (findings, redacted result,
-block decision; input never mutated). Multi-server policies resolve
+`inspectToolResult(policy, tool, result)` and
+`inspectToolError(policy, tool, error)` (findings, redacted
+result/error, block decision; input never mutated). Multi-server policies resolve
 with `resolvePolicy(policy, serverName)` (fail-closed merge, above),
 `parsePolicyJson(text)` parses a policy file rejecting duplicate
 keys, `lintPolicy(policy)` statically lints a resolved policy

@@ -6,7 +6,8 @@ import { dirname, join } from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 import {
-  BUILTIN_RESPONSE_RULES, inspectToolResult, parseAuditLog, responseActionFor,
+  BUILTIN_RESPONSE_RULES, inspectToolError, inspectToolResult, parseAuditLog,
+  responseActionFor,
   validatePolicy, verifyAuditChain, PolicyError, type Policy,
 } from "../src/index.js";
 
@@ -225,6 +226,68 @@ test("oversize: truncate with marker, block, audit; audit+truncate does not reda
   assert.ok(!at.includes("[REDACTED"), "no silent redaction in audit mode");
 });
 
+test("error responses are inspected like results (message, data, keys)", () => {
+  // Regression: JSON-RPC errors used to bypass response inspection
+  // entirely, so a tool could leak a credential by failing — clients
+  // surface error.message to the model just like result text.
+  const error = {
+    code: -32603,
+    message: `upstream failed with key ${FAKE_AWS}`,
+    data: { detail: `deploy token ${FAKE_GH}`, [FAKE_AWS]: "secret-shaped key",
+            retryable: false },
+  };
+  const r = inspectToolError(redact, "read_file", error);
+  assert.equal(r.changed, true);
+  assert.equal(r.blocked, false);
+  const out = r.error as any;
+  assert.equal(out.code, -32603, "error shape/code preserved");
+  assert.match(out.message, /\[REDACTED:aws-access-key\]/);
+  assert.match(out.data.detail, /\[REDACTED:github-token\]/);
+  assert.equal(out.data.retryable, false);
+  assert.ok(!JSON.stringify(out).includes(FAKE_AWS) &&
+            !JSON.stringify(out).includes(FAKE_GH), JSON.stringify(out));
+  assert.deepEqual(r.findings, [
+    { rule: "aws-access-key", count: 2 },
+    { rule: "github-token", count: 1 },
+  ]);
+  assert.ok(error.message.includes(FAKE_AWS), "input untouched");
+
+  const blocked = inspectToolError(
+    { responseInspection: { action: "block" } }, "read_file", error);
+  assert.equal(blocked.blocked, true);
+  assert.equal(blocked.error, error, "original withheld by proxy, not rewritten");
+
+  const audited = inspectToolError(
+    { responseInspection: { action: "audit" } }, "read_file", error);
+  assert.equal(audited.blocked, false);
+  assert.equal(audited.changed, false);
+  assert.equal(audited.error, error);
+  assert.deepEqual(audited.findings, blocked.findings,
+    "audit-mode tuning must predict block/redact findings for errors too");
+
+  for (const policy of [{}, { responseInspection: false }] as Policy[]) {
+    const off = inspectToolError(policy, "read_file", error);
+    assert.equal(off.action, "off");
+    assert.equal(off.error, error, "no config = untouched error (back compat)");
+    assert.deepEqual(off.findings, []);
+  }
+  const perToolOff = inspectToolError(
+    { responseInspection: { tools: [{ tool: "mint_token", action: "off" }] } },
+    "mint_token", error);
+  assert.equal(perToolOff.error, error, "per-tool off covers errors too");
+
+  // Malformed (non-object) errors and unscannable nesting fail closed
+  // under redact, exactly like malformed/unscannable results.
+  const bare = inspectToolError(redact, "read_file", `failed: ${FAKE_AWS}`);
+  assert.match(bare.error as string, /\[REDACTED:aws-access-key\]/);
+  let deep: Record<string, unknown> = { leaf: "x" };
+  for (let i = 0; i < 60; i++) deep = { nested: deep };
+  const unscannable = inspectToolError(redact, "read_file",
+    { code: -32603, message: "boom", data: deep });
+  assert.equal(unscannable.scanTruncated, true);
+  assert.equal(unscannable.blocked, true);
+});
+
 test("unscannable structuredContent fails closed under redact, not audit", () => {
   let deep: Record<string, unknown> = { leaf: "x" };
   for (let i = 0; i < 60; i++) deep = { nested: deep };
@@ -417,7 +480,7 @@ test("proxy block replaces response with -32005; per-tool rule beats global", as
   assert.equal(block.tool, "read_file");
 });
 
-test("proxy audit mode and shadow forward original; structured/resource redacted; binary/error untouched", async () => {
+test("proxy audit mode and shadow forward original; structured/resource/error redacted; binary untouched", async () => {
   const auditMode = startProxy({
     allowTools: ["read_file"], responseInspection: { action: "audit" } });
   auditMode.send(callFixture(1, "read_file", "leak-text"));
@@ -453,10 +516,65 @@ test("proxy audit mode and shadow forward original; structured/resource redacted
   assert.equal(binary.result.content[0].data, FAKE_AWS, "binary payload unscanned");
   h.send(callFixture(4, "read_file", "error"));
   const error = await h.next();
-  assert.equal(error.error.code, -32603);
-  assert.ok(error.error.message.includes(FAKE_AWS),
-    "JSON-RPC error responses are never rewritten");
+  assert.equal(error.error.code, -32603, "redacted error keeps its code/shape");
+  assert.match(error.error.message, /\[REDACTED:aws-access-key\]/);
+  assert.match(error.error.data.detail, /\[REDACTED:github-token\]/,
+    "error.data is inspected, not just error.message");
+  assert.ok(!JSON.stringify(error).includes(FAKE_AWS) &&
+            !JSON.stringify(error).includes(FAKE_GH),
+    "JSON-RPC error responses must not bypass response inspection");
   assert.equal(await h.close(), 0);
+  const rawAudit = readFileSync(h.audit, "utf8");
+  assert.ok(!rawAudit.includes(FAKE_AWS) && !rawAudit.includes(FAKE_GH),
+    "audit log must never contain the matched secret");
+  const errorEntry = readAudit(h.audit)
+    .filter((e: any) => e.override === "response-redacted").at(-1);
+  assert.deepEqual(errorEntry.findings, [
+    { rule: "aws-access-key", count: 1 },
+    { rule: "github-token", count: 1 },
+  ]);
+});
+
+test("proxy block/audit/shadow apply to error responses too", async () => {
+  const block = startProxy({
+    allowTools: ["read_file"], responseInspection: { action: "block" } });
+  block.send(callFixture(1, "read_file", "error"));
+  const blocked = await block.next();
+  assert.equal(blocked.error.code, -32005,
+    "block refuses a secret-bearing error response like a result");
+  assert.ok(!JSON.stringify(blocked).includes(FAKE_AWS) &&
+            !JSON.stringify(blocked).includes(FAKE_GH));
+  assert.deepEqual(blocked.error.data.findings, [
+    { rule: "aws-access-key", count: 1 },
+    { rule: "github-token", count: 1 },
+  ]);
+  assert.equal(await block.close(), 0);
+  const blockEntry = readAudit(block.audit)
+    .find((e: any) => e.override === "response-blocked");
+  assert.equal(blockEntry.decision, "deny");
+
+  const auditMode = startProxy({
+    allowTools: ["read_file"], responseInspection: { action: "audit" } });
+  auditMode.send(callFixture(1, "read_file", "error"));
+  const seen = await auditMode.next();
+  assert.ok(seen.error.message.includes(FAKE_AWS),
+    "audit mode forwards the original error, findings recorded");
+  assert.equal(await auditMode.close(), 0);
+  assert.ok(readAudit(auditMode.audit).some(
+    (e: any) => e.override === "response-audit"));
+
+  const shadow = startProxy({
+    allowTools: ["read_file"], responseInspection: { action: "block" } },
+    ["--shadow"]);
+  shadow.send(callFixture(1, "read_file", "error"));
+  const shadowSeen = await shadow.next();
+  assert.ok(shadowSeen.error.message.includes(FAKE_AWS),
+    "shadow never enforces, including error block");
+  assert.equal(await shadow.close(), 0);
+  const shadowEntry = readAudit(shadow.audit)
+    .find((e: any) => e.override === "response-blocked");
+  assert.equal(shadowEntry.shadow, true);
+  assert.equal(shadowEntry.decision, "deny", "would-block recorded");
 });
 
 test("proxy without responseInspection passes leaks through (back compat); oversize truncates", async () => {

@@ -471,6 +471,15 @@ test("proxy: batch-wrapped server responses get the same drift + inspection chec
   assert.match(text, /\[REDACTED:aws-access-key\]/,
     "secret inside a batch response is redacted");
   assert.doesNotMatch(text, /AKIA[0-9A-Z]{16}/, "raw secret must not reach the client");
+  h.send({ jsonrpc: "2.0", id: 22, method: "tools/call",
+    params: { name: "read_file", arguments: { fixture: "error" } } });
+  const errored = await h.next();
+  assert.ok(Array.isArray(errored));
+  assert.equal(errored[0].error.code, -32603);
+  assert.match(errored[0].error.message, /\[REDACTED:aws-access-key\]/,
+    "secret inside a batch-wrapped error response is redacted");
+  assert.doesNotMatch(JSON.stringify(errored), /AKIA[0-9A-Z]{16}/,
+    "raw secret must not reach the client via the error channel");
   h.send(list(3));
   const drifted = await h.next();
   assert.ok(Array.isArray(drifted));

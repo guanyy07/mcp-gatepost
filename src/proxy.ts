@@ -2,7 +2,8 @@ import { spawn, type ChildProcess } from "node:child_process";
 import type { Readable, Writable } from "node:stream";
 import {
   auditLog, CallLimiter, describeDrift, diffToolFingerprints, ensureAuditFile, evaluateCall,
-  fingerprintTools, hasDrift, hashToolFingerprints, inspectToolResult, isMethodAllowed,
+  fingerprintTools, hasDrift, hashToolFingerprints, inspectToolError, inspectToolResult,
+  isMethodAllowed,
   resolvePolicy, responseActionFor, responseInspectionEnabled, serverNameProblem,
   type ConfirmAuditDetail, type McpToolDef, type Policy, type ResponseFinding,
   type ToolCall, type ToolDrift, type ToolsFingerprint, type Verdict,
@@ -512,9 +513,11 @@ export function runProxy(opts: ProxyOptions): Promise<number> {
     };
     // --- response inspection: gate what an allowed tool returns ---
     // Forwarded tools/call ids are remembered (id -> tool queue) so the
-    // matching result can be inspected under that tool's rule. JSON-RPC
-    // error responses are never rewritten. Findings audit rule names
-    // and counts only — never the matched text.
+    // matching response can be inspected under that tool's rule —
+    // result and JSON-RPC error alike: clients surface error.message
+    // to the model, so an unexamined error channel would let a tool
+    // leak by failing what redact/block stops it returning. Findings
+    // audit rule names and counts only — never the matched text.
     const inspectionOn = responseInspectionEnabled(policy);
     const pendingToolCalls = new Map<string, string[]>();
     const registerToolCall = (msg: JsonRpcMessage, tool: string): void => {
@@ -560,10 +563,34 @@ export function runProxy(opts: ProxyOptions): Promise<number> {
         return false;
       }
     };
-    /** Replacement line for an inspected tools/call result, or null. */
+    /** Replacement line for an inspected tools/call response, or null. */
     const inspectToolResponse = (msg: JsonRpcMessage, tool: string): Buffer | null => {
-      if (!inspectionOn || msg.error !== undefined || !("result" in msg)) return null;
-      const inspected = inspectToolResult(policy, tool, msg.result);
+      if (!inspectionOn || (!("result" in msg) && !("error" in msg))) return null;
+      // A response carries result XOR error; a malformed one carrying
+      // both gets both inspected, since which half a lenient client
+      // surfaces is undefined — a clean result must not launder a
+      // secret-bearing error (or vice versa).
+      const resultPart = "result" in msg
+        ? inspectToolResult(policy, tool, msg.result) : null;
+      const errorPart = "error" in msg
+        ? inspectToolError(policy, tool, msg.error) : null;
+      const parts = [resultPart, errorPart].filter((p) => p !== null);
+      const findingCounts = new Map<string, number>();
+      for (const part of parts)
+        for (const f of part.findings)
+          findingCounts.set(f.rule, (findingCounts.get(f.rule) ?? 0) + f.count);
+      const inspected = {
+        action: parts[0]!.action,
+        blocked: parts.some((p) => p.blocked),
+        changed: parts.some((p) => p.changed),
+        findings: [...findingCounts.entries()]
+          .map(([rule, count]) => ({ rule, count }))
+          .sort((a, b) => (a.rule < b.rule ? -1 : 1)),
+        truncatedChars: parts.reduce((n, p) => n + p.truncatedChars, 0),
+        binaryBytes: resultPart?.binaryBytes ?? 0,
+        scanTruncated: parts.some((p) => p.scanTruncated),
+        errors: [...new Set(parts.flatMap((p) => p.errors))],
+      };
       if (!inspected.findings.length && !inspected.errors.length &&
           !inspected.scanTruncated) return null;
       const reasons = [
@@ -600,8 +627,11 @@ export function runProxy(opts: ProxyOptions): Promise<number> {
         } }) + "\n", "utf8");
       }
       if (inspected.changed)
-        return Buffer.from(
-          JSON.stringify({ ...msg, result: inspected.result }) + "\n", "utf8");
+        return Buffer.from(JSON.stringify({
+          ...msg,
+          ...(resultPart?.changed ? { result: resultPart.result } : {}),
+          ...(errorPart?.changed ? { error: errorPart.error } : {}),
+        }) + "\n", "utf8");
       return null;
     };
     /**
