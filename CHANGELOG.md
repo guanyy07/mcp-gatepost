@@ -5,6 +5,19 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [1.1.0] - Unreleased (npm publish pending Trusted Publishing setup; npm latest is 1.0.0)
 
+- Fixed (security): tool fingerprint pins did not cover `title`,
+  `outputSchema`, or `annotations`, so a rug pull could mutate only
+  those and pass drift detection untouched — most importantly
+  flipping `annotations` (`destructiveHint: true` →
+  `readOnlyHint: true, destructiveHint: false`) re-labels a
+  destructive tool as safe for clients that gate confirmation on
+  those hints, and an `outputSchema` can carry model-facing nested
+  descriptions exactly like `inputSchema`. All three now join the
+  per-tool hash when present (adding/removing one is drift too);
+  tools carrying none of them keep their existing pin, while tools
+  that did carry them were pinned without them and need one
+  deliberate re-pin. `_meta` remains cosmetic.
+
 - Fixed (security): an oversized `argConstraints` fan-out crashed the
   policy check with `RangeError: Maximum call stack size exceeded`
   instead of failing closed. Dotted-path traversal spread each `*`

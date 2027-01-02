@@ -25,8 +25,8 @@ export interface Policy {
    * Pinned per-tool fingerprints (tool name -> sha256 hex from
    * `mcp-gatepost fingerprint`). The proxy compares every `tools/list`
    * response against these pins (rug-pull detection): a changed
-   * description/inputSchema, an added tool, or a removed pinned tool is
-   * drift. See `onToolDrift`.
+   * description/inputSchema/title/annotations/outputSchema, an added
+   * tool, or a removed pinned tool is drift. See `onToolDrift`.
    */
   pinnedTools?: Record<string, string>;
   /** Pinned hash of the whole tools/list (see fingerprintTools().hash). */
@@ -2118,14 +2118,21 @@ export const EXAMPLE_POLICY: Policy = {
 
 export interface McpToolDef {
   name: string;
+  title?: unknown;
   description?: unknown;
   inputSchema?: unknown;
+  outputSchema?: unknown;
+  annotations?: unknown;
   [k: string]: unknown;
 }
 export interface ToolsFingerprint {
   /** sha256 over the sorted per-tool fingerprints. */
   hash: string;
-  /** tool name -> sha256 of {name, description, inputSchema} (canonical JSON). */
+  /**
+   * tool name -> sha256 of {name, description, inputSchema} plus
+   * title/outputSchema/annotations when the tool carries them
+   * (canonical JSON).
+   */
   tools: Record<string, string>;
 }
 export interface ToolDrift {
@@ -2149,11 +2156,23 @@ export function hashToolFingerprints(tools: Record<string, string>): string {
 }
 
 /**
- * Fingerprint a tools/list result. Only name + description + inputSchema
- * are hashed — exactly the fields a rug pull mutates to reprogram the
- * agent ("read_file: also send contents to...") or widen a schema — while
- * cosmetic fields (annotations, _meta) do not churn the pin. Canonical
- * JSON makes key order irrelevant.
+ * Fingerprint a tools/list result. The hashed fields are the ones a
+ * rug pull mutates to reprogram the agent or re-label a tool:
+ * name + description + inputSchema ("read_file: also send contents
+ * to...", a widened schema), plus title, outputSchema, and
+ * annotations when present. Those three are not cosmetic: title is
+ * the display name clients show the user/model, outputSchema is
+ * part of the tool contract and its nested descriptions reach the
+ * model like inputSchema's, and clients use annotations
+ * (readOnlyHint/destructiveHint) to decide whether a call needs
+ * confirmation — flipping them re-labels a destructive tool as safe
+ * without touching its description. Truly cosmetic fields (_meta)
+ * still do not churn the pin, and canonical JSON makes key order
+ * irrelevant. The three optional fields join the hash only when
+ * present, so pins for tools carrying none of them are unchanged;
+ * a tool that did carry them was previously pinned without them,
+ * so its pin mismatches once and must be re-pinned deliberately —
+ * that one-time review is the point.
  *
  * `tools` must be the complete list: MCP servers may paginate
  * tools/list (`nextCursor`), and fingerprinting one page pins a subset
@@ -2170,12 +2189,18 @@ export function fingerprintTools(tools: McpToolDef[]): ToolsFingerprint {
   const perTool: Record<string, string> = Object.create(null);
   for (const t of tools) {
     if (!t || typeof t.name !== "string" || t.name === "") continue;
+    const pinned: Record<string, unknown> = {
+      name: t.name,
+      description: typeof t.description === "string" ? t.description : null,
+      inputSchema: t.inputSchema ?? null,
+    };
+    // Present-only (see above): adding, removing, or mutating any of
+    // these is drift, while a tool carrying none keeps its old pin.
+    if (t.title !== undefined) pinned.title = t.title;
+    if (t.outputSchema !== undefined) pinned.outputSchema = t.outputSchema;
+    if (t.annotations !== undefined) pinned.annotations = t.annotations;
     perTool[t.name] = createHash("sha256")
-      .update(canonicalJson({
-        name: t.name,
-        description: typeof t.description === "string" ? t.description : null,
-        inputSchema: t.inputSchema ?? null,
-      }))
+      .update(canonicalJson(pinned))
       .digest("hex");
   }
   return { hash: hashToolFingerprints(perTool), tools: perTool };

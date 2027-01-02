@@ -573,9 +573,15 @@ mcp-gatepost fingerprint tools.json
 ```
 
 Paste `tools` into the policy as `pinnedTools` (and/or `hash` as
-`pinnedToolsListHash`). Only `name` + `description` + `inputSchema` are
-hashed (canonical JSON, so key order and cosmetic fields don't churn the
-pin). The proxy fingerprints **every** `tools/list` traversal: added,
+`pinnedToolsListHash`). `name` + `description` + `inputSchema` are
+hashed, plus `title`, `outputSchema`, and `annotations` when the tool
+carries them — annotations are not cosmetic, since clients use
+`readOnlyHint`/`destructiveHint` to decide whether a call needs
+confirmation, so flipping them must not re-label a destructive tool as
+safe behind the pin's back (canonical JSON, so key order and cosmetic
+fields like `_meta` don't churn the pin; tools carrying none of the
+three optional fields keep their existing pin, tools that did carry
+them need one deliberate re-pin). The proxy fingerprints **every** `tools/list` traversal: added,
 removed, or changed tools are drift. Servers that paginate
 `tools/list` (opaque `cursor`/`nextCursor`) are assembled page by page
 — each page is subset-checked against the pins as it arrives, so a
