@@ -1410,7 +1410,19 @@ function domainAllowed(value: string, domains: string[]): boolean {
  * object where it says list) would receive it unchecked. Treating
  * that as "missing" silently skipped the constraint, so the caller
  * fails closed on it, exactly as it does for a non-string leaf.
+ *
+ * Fan-out is capped while it accumulates, not after: spreading a huge
+ * array/object into `push(...)` throws RangeError once it exceeds the
+ * engine's argument limit, and a nested `*.*` would materialize the
+ * full product before any post-hoc length check could run. Either
+ * way the constraint check crashed (or ballooned) instead of denying.
+ * Appending one value at a time and stopping the moment the cap is
+ * passed keeps the work bounded; the truncated result is one past
+ * the cap, which the caller treats as excess and fails closed on —
+ * it never checks a prefix and waves the rest through.
  */
+const MAX_CONSTRAINT_VALUES = 10_000;
+
 function valuesAtPath(
   root: unknown, path: string,
 ): { found: boolean; values: unknown[]; malformed: boolean } {
@@ -1421,9 +1433,15 @@ function valuesAtPath(
     for (const v of current) {
       if (v === null) continue; // explicit null intermediate = absent
       if (seg === "*") {
-        if (Array.isArray(v)) next.push(...v);
-        else if (typeof v === "object") next.push(...Object.values(v as Record<string, unknown>));
-        else malformed = true;
+        const fanOut = Array.isArray(v) ? v
+          : typeof v === "object" ? Object.values(v as Record<string, unknown>)
+          : null;
+        if (fanOut === null) { malformed = true; continue; }
+        for (const item of fanOut) {
+          next.push(item);
+          if (next.length > MAX_CONSTRAINT_VALUES)
+            return { found: true, values: next, malformed };
+        }
       } else if (/^\d+$/.test(seg)) {
         if (Array.isArray(v)) {
           if (Number(seg) < v.length) next.push(v[Number(seg)]);
@@ -1434,8 +1452,7 @@ function valuesAtPath(
       } else malformed = true;
     }
     if (next.length === 0) return { found: false, values: [], malformed };
-    current = next;
-    if (current.length > 10_000) break; // bounded; caller fails closed on excess below
+    current = next; // fan-out cap above bounds this at MAX_CONSTRAINT_VALUES
   }
   return { found: true, values: current, malformed };
 }
@@ -1452,7 +1469,7 @@ function checkArgConstraints(policy: Policy, call: ToolCall): string | null {
       if (c.required) return `argument "${c.arg}" is required by policy for tool "${call.tool}" but missing`;
       continue;
     }
-    if (values.length > 10_000)
+    if (values.length > MAX_CONSTRAINT_VALUES)
       return `argument "${c.arg}" has too many values to check against policy (fail closed)`;
     for (const v of values) {
       if (typeof v !== "string")

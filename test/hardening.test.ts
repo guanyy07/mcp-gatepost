@@ -158,6 +158,48 @@ test("argConstraints: shape-confused nested args fail closed, absent stays absen
   ]) assert.equal(v(args).decision, "allow", JSON.stringify(args));
 });
 
+test("argConstraints: huge fan-out denies fail-closed instead of throwing", () => {
+  // Spreading a fan-out into push(...) throws RangeError once it
+  // passes the engine's argument limit (~200k values), so an
+  // oversized argument crashed the constraint check instead of
+  // hitting the documented "too many values" deny — and a nested
+  // *.* materialized the full product before the cap was checked.
+  const policy: Policy = {
+    allowTools: ["*"],
+    argConstraints: [
+      { arg: "files.*", allowPaths: ["src"] },
+      { arg: "groups.*.*.path", allowPaths: ["src"] },
+    ],
+  };
+  const v = (args: Record<string, unknown>) => evaluateCall(policy, { tool: "t", args });
+  // Exactly at the cap still checks (and passes); one past it denies.
+  assert.equal(v({ files: Array(10_000).fill("src/a") }).decision, "allow");
+  assert.equal(v({ files: Array(10_001).fill("src/a") }).decision, "deny");
+  // Far past the engine's spread limit: array and object fan-out
+  // both deny with the excess reason, never throw. A bad value
+  // hiding beyond the cap does not change that (no prefix is
+  // checked and waved through).
+  for (const files of [
+    Array(300_000).fill("src/a"),
+    [...Array(300_000).fill("src/a"), "/etc/passwd"],
+    Object.fromEntries(Array.from({ length: 300_000 }, (_, i) => [`k${i}`, "src/a"])),
+  ]) {
+    const verdict = v({ files });
+    assert.equal(verdict.decision, "deny");
+    assert.match(verdict.reasons.join(" "), /too many values/);
+  }
+  // Nested fan-out: the intermediate product (200 x 200) exceeds the
+  // cap even though each level alone is small.
+  const groups = Array.from({ length: 200 }, () =>
+    Array.from({ length: 200 }, () => ({ path: "src/a" })));
+  const nested = v({ groups });
+  assert.equal(nested.decision, "deny");
+  assert.match(nested.reasons.join(" "), /too many values/);
+  assert.equal(
+    v({ groups: [[{ path: "src/a" }], [{ path: "src/b" }]] }).decision, "allow",
+    "ordinary nested fan-out unaffected");
+});
+
 test("validatePolicy rejects malformed constraints and pins", () => {
   const bad: unknown[] = [
     { argConstraints: [{ arg: "path" }] },                                  // no allowlist

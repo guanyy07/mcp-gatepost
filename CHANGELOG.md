@@ -5,6 +5,19 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [1.1.0] - Unreleased (npm publish pending Trusted Publishing setup; npm latest is 1.0.0)
 
+- Fixed (security): an oversized `argConstraints` fan-out crashed the
+  policy check with `RangeError: Maximum call stack size exceeded`
+  instead of failing closed. Dotted-path traversal spread each `*`
+  fan-out into `push(...)`, which throws once a single array/object
+  exceeds the engine's argument limit (~200k values), and the
+  10,000-value cap was only checked after a whole segment had been
+  materialized — so a nested `*.*` built the full product first.
+  Fan-out now accumulates one value at a time and stops as soon as
+  the cap is passed; oversized arguments (array, object, or nested)
+  get the documented "too many values to check against policy (fail
+  closed)" deny, exactly-at-cap arguments are still checked in full,
+  and no checked prefix is ever waved through.
+
 - Fixed (security): JSON-RPC `error` responses bypassed response
   inspection entirely. Only `result` payloads were inspected, so an
   allowed tool whose upstream failure echoed a credential —
