@@ -47,6 +47,24 @@ test("argConstraints: path allowlist with lexical normalization", () => {
 
 test("argConstraints: domain allowlist, wildcard, userinfo rejected", () => {
   assert.equal(verdict("fetch_url", { url: "https://api.example.com/x" }).decision, "allow");
+  assert.equal(verdict("fetch_url", { url: "https://api.example.com:443/x" }).decision, "allow", "explicit default port");
+  // A hostname entry must not silently authorize other schemes/ports:
+  // plaintext downgrade, a different service on the same host, or a
+  // non-http scheme a downstream fetch tool might interpret locally.
+  for (const url of [
+    "http://api.example.com/x",
+    "https://api.example.com:2375/v1.24/containers/json",
+    "http://api.example.com:22/",
+    "file://api.example.com/etc/passwd",
+    "ftp://api.example.com/x",
+    "gopher://api.example.com/x",
+    "ws://a.trusted.dev/socket",
+    "http://a.trusted.dev/x",
+  ]) {
+    const v = verdict("fetch_url", { url });
+    assert.equal(v.decision, "deny", url);
+    assert.ok(!v.reasons.join(" ").includes(url), "deny reason must not echo the value");
+  }
   assert.equal(verdict("fetch_url", { url: "https://a.b.trusted.dev/x" }).decision, "allow");
   assert.equal(verdict("fetch_url", { url: "https://trusted.dev/x" }).decision, "deny", "*. does not cover apex");
   assert.equal(verdict("fetch_url", { url: "https://api.example.com.evil.com/" }).decision, "deny");

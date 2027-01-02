@@ -441,8 +441,14 @@ must satisfy every allowlist present (see
   prefixes never match absolute paths. Symlinks are **not** resolved —
   pair with a server that confines its own root.
 - `allowDomains`: exact hostname or `*.example.com` (subdomains, not the
-  apex). Values must parse as URLs; URL userinfo is rejected
-  (`https://api.example.com@evil.com/` does not pass).
+  apex). Values must be **https URLs on the default port** (an explicit
+  `:443` is fine) — a hostname alone does not pin the service reached,
+  so `http://api.example.com/` (plaintext), `https://api.example.com:2375/`
+  (a different service on the same host) and `file://api.example.com/…`
+  are all denied. URL userinfo is rejected too
+  (`https://api.example.com@evil.com/` does not pass). For an http or
+  custom-port endpoint, use `allowPatterns` with an anchored regex
+  instead, so the exception is explicit in the policy.
 - `allowPatterns`: regex sources (case-insensitive); a value must match
   at least one. Catastrophic-backtracking shapes are rejected at load.
 - `required: true` denies a matching call that omits the argument;

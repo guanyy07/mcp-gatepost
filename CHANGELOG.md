@@ -5,6 +5,19 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [1.1.0] - Unreleased (npm publish pending Trusted Publishing setup; npm latest is 1.0.0)
 
+- Fixed (security): `allowDomains` matched the hostname only, ignoring
+  scheme and port — so a policy allowlisting `api.example.com` for a
+  fetch tool also allowed `http://api.example.com/` (plaintext
+  downgrade), `https://api.example.com:2375/` (a different service on
+  the same host) and even `file://api.example.com/…` / `ftp:` /
+  `gopher:` URLs a downstream tool might interpret locally.
+  `allowDomains` now requires an https URL on the default port (an
+  explicit `:443` still passes; userinfo remains rejected), and the
+  deny reason says so without echoing the value. Policies that
+  deliberately fetch http or a custom port should switch that
+  constraint to `allowPatterns` with an anchored regex, making the
+  exception explicit.
+
 - Fixed: an audit entry larger than 256KB broke the hash chain. The
   append path read only the last 256KB of the audit file to find the
   previous `entryHash`; redaction caps each argument string (4096

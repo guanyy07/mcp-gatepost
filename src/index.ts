@@ -236,8 +236,13 @@ export interface ArgConstraint {
   allowPaths?: string[];
   /**
    * Allowed URL hostnames: exact (`api.example.com`) or wildcard
-   * (`*.example.com` = any subdomain, not the apex). Values must parse
-   * as URLs; userinfo in the URL is rejected.
+   * (`*.example.com` = any subdomain, not the apex). Values must be
+   * https URLs on the default port (an explicit `:443` is fine):
+   * plain http, other schemes (`file:`, `ftp:`, `ws:`, …) and
+   * non-default ports are denied, since a hostname alone does not
+   * pin the service actually reached. Userinfo is also rejected.
+   * For an http or custom-port endpoint, use `allowPatterns` with an
+   * anchored regex instead, so the exception is explicit.
    */
   allowDomains?: string[];
   /** Regex sources (case-insensitive); a value must match at least one. */
@@ -1346,6 +1351,13 @@ function pathAllowed(value: string, prefixes: string[]): boolean {
 function domainAllowed(value: string, domains: string[]): boolean {
   let url: URL;
   try { url = new URL(value); } catch { return false; }
+  // A hostname entry pins neither scheme nor port by itself: without
+  // this, `http://api.example.com/` (plaintext downgrade),
+  // `https://api.example.com:2375/` (a different service on the same
+  // host) and `file://api.example.com/…` all passed an allowlist the
+  // operator wrote for the https API. Require https on the default
+  // port; the URL parser normalizes an explicit `:443` to no port.
+  if (url.protocol !== "https:" || url.port !== "") return false;
   if (url.username || url.password) return false; // userinfo hides the real host
   const host = url.hostname.toLowerCase();
   if (!host) return false;
@@ -1396,7 +1408,7 @@ function checkArgConstraints(policy: Policy, call: ToolCall): string | null {
       if (c.allowPaths && !pathAllowed(v, c.allowPaths))
         return `argument "${c.arg}" is outside the allowed paths (${c.allowPaths.join(", ")})`;
       if (c.allowDomains && !domainAllowed(v, c.allowDomains))
-        return `argument "${c.arg}" is not a URL on an allowed domain (${c.allowDomains.join(", ")})`;
+        return `argument "${c.arg}" is not an https URL on an allowed domain at the default port (${c.allowDomains.join(", ")})`;
       if (c.allowPatterns) {
         let ok = false;
         for (const src of c.allowPatterns) {
