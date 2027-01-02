@@ -452,8 +452,14 @@ must satisfy every allowlist present (see
 - `allowPatterns`: regex sources (case-insensitive); a value must match
   at least one. Catastrophic-backtracking shapes are rejected at load.
 - `required: true` denies a matching call that omits the argument;
-  non-string values fail closed. Deny reasons name the constraint, never
-  the offending value.
+  non-string values fail closed. So does a present argument in the
+  wrong shape for the dotted path — `files: "/etc/passwd"` against a
+  `files.*.path` constraint, a named segment applied to an array, an
+  index applied to an object — since a downstream tool that accepts
+  the alternate shape would otherwise receive the value unchecked.
+  A genuinely absent argument (missing key, empty fan-out, explicit
+  `null` intermediate) still counts as absent, not malformed. Deny
+  reasons name the constraint, never the offending value.
 
 ### Response inspection (`responseInspection`)
 

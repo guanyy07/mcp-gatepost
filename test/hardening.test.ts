@@ -82,6 +82,48 @@ test("argConstraints: regex allowlist, nested fan-out, order vs confirm", () => 
   assert.equal(verdict("write_file", { path: "src/x" }).decision, "confirm");
 });
 
+test("argConstraints: shape-confused nested args fail closed, absent stays absent", () => {
+  // A constraint on files.*.path must not be silently skipped just
+  // because `files` arrived in the wrong shape: a downstream tool that
+  // accepts a bare string (or an object) where the schema says array
+  // would receive the path unchecked. That is the nested form of the
+  // documented "non-string values fail closed" — the argument is
+  // present, it just cannot be verified against the allowlist.
+  const policy: Policy = {
+    allowTools: ["*"],
+    argConstraints: [
+      { arg: "files.*.path", allowPaths: ["src"] },
+      { arg: "options.url", allowDomains: ["api.example.com"] },
+      { arg: "items.0.path", allowPaths: ["src"] },
+    ],
+  };
+  const v = (args: Record<string, unknown>) => evaluateCall(policy, { tool: "t", args });
+  assert.equal(v({ files: [{ path: "src/a" }] }).decision, "allow");
+  assert.equal(v({ items: [{ path: "src/a" }] }).decision, "allow", "numeric index still works");
+  for (const args of [
+    { files: "/etc/passwd" },                       // scalar where fan-out expected
+    { files: { path: "/etc/passwd" } },             // object: * yields the string, .path on it
+    { files: [["/etc/passwd"]] },                   // array element where object expected
+    { files: [{ path: "src/a" }, "/etc/passwd"] },  // one good branch does not excuse a bad one
+    { options: "https://evil.example/" },          // scalar where object expected
+    { options: ["https://evil.example/"] },        // array where object expected
+    { items: { path: "/etc/passwd" } },             // object where indexed array expected
+    { items: { "0": { path: "src/a" } } },          // numeric-key object is not an array
+  ]) {
+    const verdict = v(args);
+    assert.equal(verdict.decision, "deny", JSON.stringify(args));
+    assert.ok(!verdict.reasons.join(" ").includes("/etc/passwd"), "deny reason must not echo the value");
+    assert.ok(!verdict.reasons.join(" ").includes("evil.example"), "deny reason must not echo the value");
+  }
+  // Genuinely absent stays absent (required:false): missing key, empty
+  // fan-out, an element without the optional field, explicit null
+  // intermediate (the common "no options" spelling).
+  for (const args of [
+    {}, { files: [] }, { files: [{}] }, { files: null }, { options: null },
+    { files: [{ path: "src/a" }, {}] },
+  ]) assert.equal(v(args).decision, "allow", JSON.stringify(args));
+});
+
 test("validatePolicy rejects malformed constraints and pins", () => {
   const bad: unknown[] = [
     { argConstraints: [{ arg: "path" }] },                                  // no allowlist

@@ -5,6 +5,23 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [1.1.0] - Unreleased (npm publish pending Trusted Publishing setup; npm latest is 1.0.0)
 
+- Fixed (security): a shape-confused nested argument silently skipped
+  its `argConstraints` entry. Dotted-path traversal treated "present
+  but the wrong shape" as "missing": against a `files.*.path`
+  allowlist, `files: "/etc/passwd"` (scalar where fan-out was
+  expected), `files: { "path": "/etc/passwd" }`, or
+  `options: "https://evil.example/"` against `options.url` all
+  produced no values to check, so the constraint passed and a
+  downstream tool accepting the alternate shape received the value
+  unchecked. Traversal now distinguishes absent (missing key, empty
+  fan-out, out-of-range index, explicit `null` intermediate — still
+  governed by `required` alone) from malformed (scalar where the path
+  must traverse, named segment on an array, index on an object —
+  including a numeric-key object, which is not an array), and
+  malformed fails closed with a reason that names the constraint,
+  never the value. Correctly shaped and genuinely absent arguments
+  are unaffected.
+
 - Fixed (security): `allowDomains` matched the hostname only, ignoring
   scheme and port — so a policy allowlisting `api.example.com` for a
   fetch tool also allowed `http://api.example.com/` (plaintext

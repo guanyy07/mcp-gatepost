@@ -222,7 +222,14 @@ export interface CallLimit {
 export interface ArgConstraint {
   /** Tool glob (exact or trailing `*`). Omit to apply to every tool. */
   tool?: string;
-  /** Dotted argument path, e.g. "path", "options.url", "files.*.path". */
+  /**
+   * Dotted argument path, e.g. "path", "options.url", "files.*.path"
+   * (`*` fans out over arrays/objects, a numeric segment indexes an
+   * array). A missing key / empty fan-out / null intermediate counts
+   * as absent; a present value in the wrong shape (scalar where the
+   * path must traverse, named segment on an array, index on an
+   * object) fails closed instead of skipping the constraint.
+   */
   arg: string;
   /** If true, a matching call without this argument is denied. */
   required?: boolean;
@@ -1367,27 +1374,49 @@ function domainAllowed(value: string, domains: string[]): boolean {
   });
 }
 
-/** Collect values at a dotted path; `*` fans out over arrays/objects. */
-function valuesAtPath(root: unknown, path: string): { found: boolean; values: unknown[] } {
+/**
+ * Collect values at a dotted path; `*` fans out over arrays/objects.
+ *
+ * Absent and malformed are different outcomes. A missing key, an
+ * out-of-range index, an empty fan-out, or an explicit null
+ * intermediate means the argument simply is not there (`found:
+ * false`, so only `required` denies). But a present value in the
+ * wrong shape — a scalar where `*`/a key/an index must traverse, a
+ * named segment applied to an array, an index applied to an object —
+ * sets `malformed`: the argument IS there, it just cannot be checked
+ * against the allowlist, and a downstream tool that accepts the
+ * alternate shape (a bare string where the schema says array, an
+ * object where it says list) would receive it unchecked. Treating
+ * that as "missing" silently skipped the constraint, so the caller
+ * fails closed on it, exactly as it does for a non-string leaf.
+ */
+function valuesAtPath(
+  root: unknown, path: string,
+): { found: boolean; values: unknown[]; malformed: boolean } {
   let current: unknown[] = [root];
+  let malformed = false;
   for (const seg of path.split(".")) {
     const next: unknown[] = [];
     for (const v of current) {
+      if (v === null) continue; // explicit null intermediate = absent
       if (seg === "*") {
         if (Array.isArray(v)) next.push(...v);
-        else if (v && typeof v === "object") next.push(...Object.values(v as Record<string, unknown>));
-      } else if (v && typeof v === "object" && !Array.isArray(v) &&
-                 Object.prototype.hasOwnProperty.call(v, seg)) {
-        next.push((v as Record<string, unknown>)[seg]);
-      } else if (Array.isArray(v) && /^\d+$/.test(seg) && Number(seg) < v.length) {
-        next.push(v[Number(seg)]);
-      }
+        else if (typeof v === "object") next.push(...Object.values(v as Record<string, unknown>));
+        else malformed = true;
+      } else if (/^\d+$/.test(seg)) {
+        if (Array.isArray(v)) {
+          if (Number(seg) < v.length) next.push(v[Number(seg)]);
+        } else malformed = true;
+      } else if (typeof v === "object" && !Array.isArray(v)) {
+        if (Object.prototype.hasOwnProperty.call(v, seg))
+          next.push((v as Record<string, unknown>)[seg]);
+      } else malformed = true;
     }
-    if (next.length === 0) return { found: false, values: [] };
+    if (next.length === 0) return { found: false, values: [], malformed };
     current = next;
     if (current.length > 10_000) break; // bounded; caller fails closed on excess below
   }
-  return { found: true, values: current };
+  return { found: true, values: current, malformed };
 }
 
 /** Returns a deny reason, or null when every constraint passes. Never
@@ -1395,7 +1424,9 @@ function valuesAtPath(root: unknown, path: string): { found: boolean; values: un
 function checkArgConstraints(policy: Policy, call: ToolCall): string | null {
   for (const c of policy.argConstraints ?? []) {
     if (c.tool !== undefined && !matches(c.tool, call.tool)) continue;
-    const { found, values } = valuesAtPath(call.args ?? {}, c.arg);
+    const { found, values, malformed } = valuesAtPath(call.args ?? {}, c.arg);
+    if (malformed)
+      return `argument "${c.arg}" has an unexpected shape for its policy constraint (failing closed)`;
     if (!found) {
       if (c.required) return `argument "${c.arg}" is required by policy for tool "${call.tool}" but missing`;
       continue;
